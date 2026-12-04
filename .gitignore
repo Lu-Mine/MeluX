@@ -1,0 +1,51 @@
+# Gradle / Kotlin / JVM
+.gradle/
+**/build/
+!gradle/wrapper/gradle-wrapper.jar
+local.properties
+*.hprof
+*.jfr
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.fleet/
+
+# Native C/C++/Rust toolchains
+target/
+cmake-build-*/
+.cxx/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+*.msi
+*.msix
+
+# Windows OS
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Secrets, local runtime data, and user-supplied non-redistributable fonts/assets
+.env
+.env.*
+*.keystore
+*.jks
+*.pfx
+local-fonts/
+assets/local-fonts/
+**/sf_pro*.ttf
+**/sf_pro*.otf
+**/SF-Pro*.ttf
+**/SF-Pro*.otf
+**/SF-Compact*.ttf
+**/SF-Compact*.otf
+.local-research/
