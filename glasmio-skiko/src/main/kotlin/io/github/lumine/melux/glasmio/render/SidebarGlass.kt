@@ -231,8 +231,8 @@ fun Modifier.sidebarGlassBackdrop(
                     }
                 }
 
-                // Step B: Separable 13-tap variable Gaussian extension blur (H then V)
-                val blurInputLayer = if (mirrorEdgeEnabled) {
+                // Step B & C: Chain 13-tap variable Gaussian extension blur -> 5-level 13-tap Mip Pyramid -> SidebarFaceShader
+                val extFilter = if (mirrorEdgeEnabled) {
                     val sigma = 10.dp.toPx()
                     val maskW = max(size.width * 0.28f, 16f)
                     val sideDir = if (isLeftSidebar) 1f else -1f
@@ -251,42 +251,17 @@ fun Modifier.sidebarGlassBackdrop(
                     vShader.setFloatUniform("outsideDirection", sideDir)
                     vShader.setFloatUniform("axis", 0f, 1f)
 
-                    val hLayer = cache.ensureExtHLayer()
-                    hLayer.compositingStrategy = CompositingStrategy.Offscreen
-                    hLayer.clip = true
-                    hLayer.renderEffect = skikoRuntimeShaderFilter(hShader, "content").toComposeRenderEffect()
-                    hLayer.record(this, layoutDirection, baseSize) { drawLayer(mirroredLayer) }
-
-                    val vLayer = cache.ensureExtVLayer()
-                    vLayer.compositingStrategy = CompositingStrategy.Offscreen
-                    vLayer.clip = true
-                    vLayer.renderEffect = skikoRuntimeShaderFilter(vShader, "content").toComposeRenderEffect()
-                    vLayer.record(this, layoutDirection, baseSize) { drawLayer(hLayer) }
-                    vLayer
+                    val hFilter = skikoRuntimeShaderFilter(hShader, "content")
+                    skikoRuntimeShaderFilter(vShader, "content", input = hFilter)
                 } else {
-                    mirroredLayer
+                    null
                 }
 
-                // Step C: 13-tap Mip Pyramid + SidebarFaceShader
-                val atlas = cache.mipPyramid.buildAtlas(
-                    scope = this,
-                    baseSize = baseSize,
-                    maxLod = maxLod,
-                ) {
-                    drawLayer(blurInputLayer)
-                }
+                val mipInputs = buildSkiko13TapMipInputs(cache.shaderCache, baseInput = extFilter)
 
                 val faceShader = cache.shaderCache.obtainRuntimeShader("MeluX.SidebarFace", SidebarFaceShader)
-                faceShader.setFloatUniform(
-                    "nativeAtlasBaseSize",
-                    cache.mipPyramid.lastBaseSize.width.toFloat(),
-                    cache.mipPyramid.lastBaseSize.height.toFloat(),
-                )
-                faceShader.setFloatUniform("nativeAtlasRects", cache.mipPyramid.packedRectsUniform)
-                faceShader.setFloatUniform(
-                    "nativeAtlasLastLevel",
-                    (cache.mipPyramid.lastAtlasRects.size - 1).coerceAtLeast(0).toFloat(),
-                )
+                faceShader.setFloatUniform("nativeAtlasBaseSize", baseSize.width.toFloat(), baseSize.height.toFloat())
+                faceShader.setFloatUniform("nativeAtlasLastLevel", 4f)
                 faceShader.setFloatUniform("sidebarRadii", primaryRadiusPx, fillRadiusPx)
                 faceShader.setFloatUniform(
                     "sidebarFillWeights",
@@ -306,9 +281,10 @@ fun Modifier.sidebarGlassBackdrop(
                 val out = cache.ensureOutputLayer()
                 out.compositingStrategy = CompositingStrategy.Offscreen
                 out.clip = true
-                out.renderEffect = skikoRuntimeShaderFilter(faceShader, "content").toComposeRenderEffect()
-                out.record(this, layoutDirection, cache.mipPyramid.lastBaseSize) {
-                    drawLayer(atlas)
+                out.renderEffect = skikoMultiInputRuntimeShaderFilter(faceShader, NativeMipChildNames, mipInputs)
+                    .toComposeRenderEffect()
+                out.record(this, layoutDirection, baseSize) {
+                    drawLayer(mirroredLayer)
                 }
                 cache.cachedOutput = out
                 cache.cachedPadPx = padPx
@@ -362,8 +338,6 @@ private class SidebarGlassDrawCache(
     var coordinates: LayoutCoordinates? = null
 
     private var mirroredLayer: GraphicsLayer? = null
-    private var extHLayer: GraphicsLayer? = null
-    private var extVLayer: GraphicsLayer? = null
     private var outputLayer: GraphicsLayer? = null
 
     var cachedOutput: GraphicsLayer? = null
@@ -373,12 +347,6 @@ private class SidebarGlassDrawCache(
     fun ensureMirroredLayer(): GraphicsLayer =
         mirroredLayer ?: graphicsContext.createGraphicsLayer().also { mirroredLayer = it }
 
-    fun ensureExtHLayer(): GraphicsLayer =
-        extHLayer ?: graphicsContext.createGraphicsLayer().also { extHLayer = it }
-
-    fun ensureExtVLayer(): GraphicsLayer =
-        extVLayer ?: graphicsContext.createGraphicsLayer().also { extVLayer = it }
-
     fun ensureOutputLayer(): GraphicsLayer =
         outputLayer ?: graphicsContext.createGraphicsLayer().also { outputLayer = it }
 
@@ -386,12 +354,8 @@ private class SidebarGlassDrawCache(
         mipPyramid.release()
         dropShadow.release()
         mirroredLayer?.let(graphicsContext::releaseGraphicsLayer)
-        extHLayer?.let(graphicsContext::releaseGraphicsLayer)
-        extVLayer?.let(graphicsContext::releaseGraphicsLayer)
         outputLayer?.let(graphicsContext::releaseGraphicsLayer)
         mirroredLayer = null
-        extHLayer = null
-        extVLayer = null
         outputLayer = null
         cachedOutput = null
         shaderCache.clear()

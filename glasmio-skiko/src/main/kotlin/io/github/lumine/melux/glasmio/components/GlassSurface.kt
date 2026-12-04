@@ -40,6 +40,7 @@ import io.github.lumine.melux.glasmio.render.LiquidGlassStyle
 import io.github.lumine.melux.glasmio.render.LiquidMenuContour
 import io.github.lumine.melux.glasmio.render.LiquidMenuContourWorkspace
 import io.github.lumine.melux.glasmio.render.LiquidMenuMorphGlassShader
+import io.github.lumine.melux.glasmio.render.NativeGlassFaceRecipe
 import io.github.lumine.melux.glasmio.render.SkikoDropShadowRenderer
 import io.github.lumine.melux.glasmio.render.SkikoLiquidMenuFieldTexture
 import io.github.lumine.melux.glasmio.render.SkikoRuntimeShaderCacheImpl
@@ -79,7 +80,7 @@ fun GlassSurface(
 fun defaultLiquidGlassStyle(
     isDark: Boolean,
     clear: Boolean = false,
-    blurRadius: Dp = 12.dp,
+    blurRadius: Dp = 10.dp,
     refractionHeight: Dp = 20.dp,
     refractionAmount: Dp = 14.dp,
     chromaticAberration: Boolean = false,
@@ -89,11 +90,11 @@ fun defaultLiquidGlassStyle(
     refractionAmount = refractionAmount,
     outerRefractionHeight = 9.dp,
     outerRefractionAmount = 7.dp,
-    vibrancySaturation = if (isDark) 1.30f else 1.24f,
+    vibrancySaturation = if (clear) 1.06f else if (isDark) 1.30f else 1.20f,
     tint = when {
-        clear -> if (isDark) Color.White.copy(alpha = 0.05f) else Color.White.copy(alpha = 0.14f)
-        isDark -> Color(0xFF1E2028).copy(alpha = 0.34f)
-        else -> Color.White.copy(alpha = 0.32f)
+        clear -> Color.Transparent
+        isDark -> Color(0xFF16181E).copy(alpha = 0.24f)
+        else -> Color.White.copy(alpha = 0.14f)
     },
     highlightColor = Color.White,
     highlightAngleDegrees = 38f,
@@ -101,7 +102,7 @@ fun defaultLiquidGlassStyle(
     innerShadowAlpha = if (clear) 0.35f else 0.85f,
     dropShadowRadius = 20.dp,
     dropShadowOffsetY = 8.dp,
-    dropShadowColor = Color.Black.copy(alpha = if (isDark) 0.34f else 0.16f),
+    dropShadowColor = Color.Black.copy(alpha = if (isDark) 0.36f else 0.18f),
     clearMaterial = clear,
     chromaticAberration = chromaticAberration,
 )
@@ -211,7 +212,10 @@ fun LiquidMorphSurface(
                     if (governance.config.refractionEnabled) refractionAmount.toPx() else 0f,
                 )
                 shader.setFloatUniform("pointScale", density)
-                val tint = if (isDark) Color(0xFF20222A).copy(alpha = 0.42f) else Color.White.copy(alpha = 0.40f)
+                val face = NativeGlassFaceRecipe.regular(isDark = isDark, largeSurface = true)
+                shader.setFloatUniform("faceCurve", face.saturation, face.black, face.white, face.luminanceRollOff)
+                shader.setColorUniform("faceFill", face.faceFill)
+                val tint = if (isDark) Color(0xFF181A22).copy(alpha = 0.24f) else Color.White.copy(alpha = 0.16f)
                 shader.setColorUniform("surfaceTint", tint)
                 shader.setFloatUniform("highlightAlpha", if (governance.config.specularHighlightEnabled) 0.88f else 0f)
 

@@ -3,29 +3,25 @@
  * Copyright 2026 MeluX contributors
  * SPDX-License-Identifier: Apache-2.0
  *
- * Adapted from Glasmio NativeGlassMipPyramid.kt & NavigationGlassFilter.kt (main@64b2d00).
- * Implements the 13-tap Compute13Tap Mip Pyramid downsampler and single-pass packed mip atlas
- * optical material shader (trilinear LOD + CASDF inner/outer refraction + dark/light fill + vibrancy)
- * using Compose GraphicsLayer offscreen barriers on Skiko/Skia.
+ * Adapted from Glasmio NativeGlassMipPyramid.kt, NavigationGlassFilter.kt & NavigationMaterialRenderer.kt (main@64b2d00).
+ *
+ * Uses Skia's native multi-input ImageFilter DAG (makeMatrixTransform + makeRuntimeShader) so every
+ * 13-tap Compute13Tap mip level (1/2, 1/4, 1/8, 1/16) runs at reduced resolution AND stays in aligned
+ * base coordinates — completely immune to Skia SkPicture clip-bounds truncation.
  */
 
 package io.github.lumine.melux.glasmio.render
 
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.GraphicsContext
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.layer.CompositingStrategy
 import androidx.compose.ui.graphics.layer.GraphicsLayer
-import androidx.compose.ui.graphics.layer.drawLayer
-import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
+import org.jetbrains.skia.ImageFilter
 import kotlin.math.ceil
 import kotlin.math.log2
-import kotlin.math.max
 import kotlin.math.pow
 
 /** Recovered Glasmio Compute13Tap kernel weights & offsets. */
@@ -42,6 +38,46 @@ data class GlassMipKernel(
     }
 }
 
+/**
+ * Exact upstream Glasmio NavigationMaterialRecipe face parameters (iOS 27 QuartzCore AIR).
+ */
+data class NativeGlassFaceRecipe(
+    val saturation: Float,
+    val black: Float,
+    val white: Float,
+    val luminanceRollOff: Float,
+    val faceFill: Color,
+) {
+    companion object {
+        fun regular(isDark: Boolean, largeSurface: Boolean = true): NativeGlassFaceRecipe =
+            if (isDark) {
+                NativeGlassFaceRecipe(
+                    saturation = 1.30f,
+                    black = 0.125f,
+                    white = 1.125f,
+                    luminanceRollOff = if (largeSurface) 0.65f else 0.40f,
+                    faceFill = Color.Transparent,
+                )
+            } else {
+                NativeGlassFaceRecipe(
+                    saturation = 1.20f,
+                    black = 0.40f,
+                    white = 1.03f,
+                    luminanceRollOff = 0.0f,
+                    faceFill = Color.White.copy(alpha = 0.20f),
+                )
+            }
+
+        fun clear(): NativeGlassFaceRecipe = NativeGlassFaceRecipe(
+            saturation = 1.06f,
+            black = 0.125f,
+            white = 1.08f,
+            luminanceRollOff = 0.0f,
+            faceFill = Color.Transparent,
+        )
+    }
+}
+
 /** CPU radius packing matching iOS 27 QuartzCore explicit-LOD transform. */
 fun nativeGlassLod(radiusPx: Float): Float {
     val packed = radiusPx.coerceAtLeast(0f) * 1.6f
@@ -50,52 +86,40 @@ fun nativeGlassLod(radiusPx: Float): Float {
 
 /** Required capture padding for the 13-tap recursive mip stencil + outer refraction ray. */
 fun mipCapturePadding(radiusPx: Float, outerAmountPx: Float): Float {
-    val maxLod = nativeGlassLod(radiusPx * (8f / 5f))
+    val maxLod = nativeGlassLod(radiusPx * (8f / 5f)).coerceAtMost(4f)
     val mipSupport = 4.5f * (2f.pow(ceil(maxLod)) - 1f)
-    return (mipSupport + outerAmountPx).coerceIn(16f, 180f)
+    return (mipSupport + outerAmountPx).coerceIn(24f, 160f)
 }
 
 /**
- * 13-tap Compute13Tap downsampler SkSL shader.
- * Samples 1 center + 4 inner axial + 4 inner diagonal + 4 outer axial taps with
- * exact recovered QuartzCore weights.
+ * 13-tap Compute13Tap kernel evaluated on a 0.5x downscaled Skia ImageFilter branch.
+ * Preserves exact QuartzCore weights (.10546875 / .09020996 / .07708740 / .05633545)
+ * at ±1 and ±2 texel strides.
  */
 const val NativeMip13TapDownsampleShader = """
 uniform shader content;
-uniform float2 inputSize;
-uniform float2 outputSize;
 uniform float2 kernelOffsets;
 uniform float4 kernelWeights;
 
-float4 sampleClamped(float2 coord) {
-    float2 clamped = clamp(coord, float2(0.5), inputSize - float2(0.5));
-    return float4(content.eval(clamped));
-}
-
 half4 main(float2 p) {
-    if (p.x < 0.0 || p.y < 0.0 || p.x >= outputSize.x || p.y >= outputSize.y) {
-        return half4(0.0);
-    }
-    float2 index = floor(p);
-    float2 center = (index + 0.5) * inputSize / outputSize;
-    float2 inner = kernelOffsets.x * inputSize / outputSize;
-    float2 outer = kernelOffsets.y * inputSize / outputSize;
+    float2 inner = float2(kernelOffsets.x);
+    float2 outer = float2(kernelOffsets.y);
 
-    half4 t0 = half4(sampleClamped(center));
-    half4 t1 = half4(sampleClamped(center + float2(-inner.x, 0.0)));
-    half4 t2 = half4(sampleClamped(center + float2( inner.x, 0.0)));
-    half4 t3 = half4(sampleClamped(center + float2(0.0, -inner.y)));
-    half4 t4 = half4(sampleClamped(center + float2(0.0,  inner.y)));
+    half4 t0 = content.eval(p);
+    half4 t1 = content.eval(p + float2(-inner.x, 0.0));
+    half4 t2 = content.eval(p + float2( inner.x, 0.0));
+    half4 t3 = content.eval(p + float2(0.0, -inner.y));
+    half4 t4 = content.eval(p + float2(0.0,  inner.y));
 
-    half4 t5 = half4(sampleClamped(center - inner));
-    half4 t6 = half4(sampleClamped(center + inner));
-    half4 t7 = half4(sampleClamped(center + float2(-inner.x,  inner.y)));
-    half4 t8 = half4(sampleClamped(center + float2( inner.x, -inner.y)));
+    half4 t5 = content.eval(p - inner);
+    half4 t6 = content.eval(p + inner);
+    half4 t7 = content.eval(p + float2(-inner.x,  inner.y));
+    half4 t8 = content.eval(p + float2( inner.x, -inner.y));
 
-    half4 t9  = half4(sampleClamped(center + float2(-outer.x, 0.0)));
-    half4 t10 = half4(sampleClamped(center + float2( outer.x, 0.0)));
-    half4 t11 = half4(sampleClamped(center + float2(0.0, -outer.y)));
-    half4 t12 = half4(sampleClamped(center + float2(0.0,  outer.y)));
+    half4 t9  = content.eval(p + float2(-outer.x, 0.0));
+    half4 t10 = content.eval(p + float2( outer.x, 0.0));
+    half4 t11 = content.eval(p + float2(0.0, -outer.y));
+    half4 t12 = content.eval(p + float2(0.0,  outer.y));
 
     half4 axisInner = (t3 + t1) + t4 + t2;
     half4 diagonal  = (t5 + t7) + t8 + t6;
@@ -108,39 +132,35 @@ half4 main(float2 p) {
 }
 """
 
+val NativeMipChildNames: Array<String> = arrayOf("mip0", "mip1", "mip2", "mip3", "mip4")
+
 /**
- * Packed mip-atlas trilinear sampling helpers shared by Liquid Glass surfaces & Sidebar face shader.
+ * Multi-input trilinear mip-pyramid sampling helpers (mip0 = 1x, mip1 = 1/2x, mip2 = 1/4x,
+ * mip3 = 1/8x, mip4 = 1/16x) all aligned to base capture coordinates.
  */
 const val NativeAtlasSamplingFunctions = """
-uniform shader content;
+uniform shader mip0;
+uniform shader mip1;
+uniform shader mip2;
+uniform shader mip3;
+uniform shader mip4;
 uniform float2 nativeAtlasBaseSize;
-uniform float4 nativeAtlasRects[10];
 uniform float nativeAtlasLastLevel;
 
-float4 nativeAtlasRect(int level) {
-    if (level <= 0) return nativeAtlasRects[0];
-    if (level == 1) return nativeAtlasRects[1];
-    if (level == 2) return nativeAtlasRects[2];
-    if (level == 3) return nativeAtlasRects[3];
-    if (level == 4) return nativeAtlasRects[4];
-    if (level == 5) return nativeAtlasRects[5];
-    if (level == 6) return nativeAtlasRects[6];
-    if (level == 7) return nativeAtlasRects[7];
-    if (level == 8) return nativeAtlasRects[8];
-    return nativeAtlasRects[9];
-}
-
-float4 nativeAtlasBilinear(float2 coordinate, int level) {
-    float4 rect = nativeAtlasRect(level);
-    float2 pixel = clamp(coordinate / nativeAtlasBaseSize * rect.zw - 0.5, float2(0.0), rect.zw - 1.0);
-    return float4(content.eval(rect.xy + pixel + 0.5));
+float4 nativeMipLevelSample(float2 coord, int level) {
+    float2 c = clamp(coord, float2(0.5), nativeAtlasBaseSize - float2(0.5));
+    if (level <= 0) return float4(mip0.eval(c));
+    if (level == 1) return float4(mip1.eval(c));
+    if (level == 2) return float4(mip2.eval(c));
+    if (level == 3) return float4(mip3.eval(c));
+    return float4(mip4.eval(c));
 }
 
 float4 nativeAtlasSample(float2 coordinate, float lod) {
     float bounded = clamp(lod, 0.0, nativeAtlasLastLevel);
     int lower = int(floor(bounded));
     int upper = int(min(float(lower + 1), nativeAtlasLastLevel));
-    return mix(nativeAtlasBilinear(coordinate, lower), nativeAtlasBilinear(coordinate, upper), fract(bounded));
+    return mix(nativeMipLevelSample(coordinate, lower), nativeMipLevelSample(coordinate, upper), fract(bounded));
 }
 
 float nativeGlassLod(float radius) {
@@ -150,11 +170,13 @@ float nativeGlassLod(float radius) {
 """
 
 /**
- * Full Liquid Glass optical material shader operating on a packed 13-tap Mip Atlas:
+ * Full Liquid Glass optical material shader operating on the 5-level Skia 13-tap Mip Pyramid:
  * - CASDF inner & outer optical refraction rays
  * - Optional 7-band spectral chromatic aberration
  * - Trilinear mip LOD blur modulated by CASDF depth
- * - Dark/Light fill mixing + Rec.709 vibrancy + tint + subtle shadow lift
+ * - Dark/Light fill mixing (min/max + 50% fill)
+ * - Exact upstream iOS 27 QuartzCore Native Face Curve (luminanceRollOff + black/white remap + saturation + faceFill)
+ * - Optional surface overlay tint
  */
 const val NativeAtlasLiquidGlassShader =
     GlassColorSpaceShaderFunctions +
@@ -170,8 +192,9 @@ uniform float4 nativeAtlasLensParameters;
 uniform float3 nativeAtlasFillWeights;
 uniform float nativeAtlasOuterOpacity;
 uniform float chromaticEnabled;
-uniform float vibrancySaturation;
-uniform float4 surfaceTint;
+uniform float4 faceCurve;       // (saturation, black, white, luminanceRollOff)
+uniform float4 faceFill;        // (r, g, b, a)
+uniform float4 surfaceTint;     // extra caller tint overlay (r, g, b, a)
 
 float nativeAtlasBlurOpacity(float distance) {
     float d = distance / max(pointScale, 0.00001);
@@ -204,10 +227,6 @@ float3 nativeAtlasChromaticSample(float2 coord, float lod, float2 delta) {
 }
 
 half4 main(float2 coordinate) {
-    if (coordinate.x < 0.0 || coordinate.y < 0.0 ||
-        coordinate.x >= nativeAtlasBaseSize.x || coordinate.y >= nativeAtlasBaseSize.y) {
-        return half4(0.0);
-    }
     float2 localP = coordinate - captureOrigin;
     float3 field = glassField(localP, 0.35);
 
@@ -247,166 +266,73 @@ half4 main(float2 coordinate) {
         color = mix(color, outerRgb, outerOpacity);
     }
 
-    // Shadow lift in linear sRGB so very dark backdrops keep glass legibility
-    float3 lin = glassToLinearSrgb(color);
-    float linLuma = dot(lin, float3(0.2126, 0.7152, 0.0722));
-    if (linLuma < 0.18) {
-        float lift = 0.055 * (1.0 - smoothstep(0.0, 0.18, linLuma));
-        color = glassFromLinearSrgb(min(lin + float3(lift), float3(1.0)));
+    // Exact upstream QuartzCore AIR Native Face Curve (NavigationMaterialRenderer.kt):
+    float luminance = dot(color, float3(0.2126, 0.7152, 0.0722));
+    if (faceCurve.w > 0.0) {
+        float gain = clamp(1.0 - luminance * faceCurve.w, 0.0, 1.0);
+        color = mix(float3(luminance * gain), color * gain, 1.0 + 0.3 * (1.0 - gain));
+        luminance = dot(color, float3(0.2126, 0.7152, 0.0722));
     }
-
-    // Rec.709 vibrancy chroma boost
-    float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
-    color = clamp(float3(luma) + vibrancySaturation * (color - float3(luma)), 0.0, 1.0);
-
-    // Surface tint compositing
+    color = (luminance * (faceCurve.z - faceCurve.y) + faceCurve.y)
+        + (color - float3(luminance)) * faceCurve.x;
+    color = mix(color, faceFill.rgb, faceFill.a);
     color = mix(color, surfaceTint.rgb, surfaceTint.a);
-    return half4(color, 1.0);
+
+    return half4(clamp(color, 0.0, 1.0), 1.0);
 }
 """
 
 /**
- * Manages offscreen Compose [GraphicsLayer] barriers to build a true 13-tap Mip Pyramid
- * and pack Levels 0..N into a single contiguous Skia atlas layer.
+ * Builds the 5-level Skia 13-tap Compute13Tap Mip Pyramid ImageFilter inputs
+ * (`[mip0, mip1, mip2, mip3, mip4]`) chained on top of [baseInput].
+ *
+ * Each level downscales by 0.5x (reducing pixel work by 4x per level), applies the exact
+ * 13-tap Compute13Tap kernel, and scales back by 2^level with GPU bilinear sampling.
+ */
+fun buildSkiko13TapMipInputs(
+    shaderCache: SkikoRuntimeShaderCache,
+    baseInput: ImageFilter? = null,
+    kernel: GlassMipKernel = GlassMipKernel.Compute13Tap,
+): Array<ImageFilter?> {
+    val mipShader = shaderCache.obtainRuntimeShader("MeluX.Mip13TapKernel", NativeMip13TapDownsampleShader)
+    mipShader.setFloatUniform("kernelOffsets", kernel.innerOffset, kernel.outerOffset)
+    mipShader.setFloatUniform(
+        "kernelWeights",
+        kernel.centerWeight,
+        kernel.innerWeight,
+        kernel.diagonalWeight,
+        kernel.outerWeight,
+    )
+
+    var prevDown = baseInput
+    val outputs = arrayOfNulls<ImageFilter>(5)
+    outputs[0] = baseInput
+
+    var upscale = 1f
+    for (level in 1..4) {
+        upscale *= 2f
+        val half = skikoScaleFilter(0.5f, 0.5f, input = prevDown)
+        val filtered = skikoRuntimeShaderFilter(mipShader, "content", input = half)
+        prevDown = filtered
+        outputs[level] = skikoScaleFilter(upscale, upscale, input = filtered)
+    }
+    return outputs
+}
+
+/**
+ * Single-layer Skiko Mip Pyramid materializer.
+ * Replaces multi-layer atlas packing with Skia's native multi-input ImageFilter DAG so
+ * clip bounds never truncate mip levels and static-frame caching retains a single GraphicsLayer.
  */
 class SkikoMipPyramidSession(
     private val graphicsContext: GraphicsContext,
     private val shaderCache: SkikoRuntimeShaderCache = SkikoRuntimeShaderCacheImpl(),
 ) {
-    private val levelLayers = ArrayList<GraphicsLayer>()
-    private var atlasLayer: GraphicsLayer? = null
     private var outputLayer: GraphicsLayer? = null
 
-    val lastAtlasRects = ArrayList<IntRect>()
-    var lastAtlasSize: IntSize = IntSize.Zero
-        private set
-    var lastBaseSize: IntSize = IntSize.Zero
-        private set
-    val packedRectsUniform = FloatArray(10 * 4)
-
-    /**
-     * Records [drawBaseBackdrop] into level 0, builds levels 1..N with the 13-tap Compute13Tap
-     * SkSL downsampler, and packs all levels into [atlasLayer].
-     */
-    fun buildAtlas(
-        scope: DrawScope,
-        baseSize: IntSize,
-        maxLod: Float,
-        kernel: GlassMipKernel = GlassMipKernel.Compute13Tap,
-        drawBaseBackdrop: DrawScope.() -> Unit,
-    ): GraphicsLayer {
-        val extent = IntSize(baseSize.width.coerceAtLeast(2), baseSize.height.coerceAtLeast(2))
-        val requestedLevels = ceil(maxLod.coerceIn(0f, 8f)).toInt().coerceAtMost(9)
-
-        lastAtlasRects.clear()
-        lastAtlasRects += IntRect(0, 0, extent.width, extent.height)
-        var prev = extent
-        var cursorX = 0
-        while (lastAtlasRects.size <= requestedLevels && (prev.width > 2 || prev.height > 2)) {
-            prev = IntSize((prev.width / 2).coerceAtLeast(1), (prev.height / 2).coerceAtLeast(1))
-            lastAtlasRects += IntRect(
-                left = cursorX,
-                top = extent.height,
-                right = cursorX + prev.width,
-                bottom = extent.height + prev.height,
-            )
-            cursorX += prev.width
-        }
-
-        val atlasW = max(extent.width, lastAtlasRects.maxOf { it.right })
-        val atlasH = lastAtlasRects.maxOf { it.bottom }
-        lastBaseSize = extent
-        lastAtlasSize = IntSize(atlasW, atlasH)
-
-        packedRectsUniform.fill(0f)
-        lastAtlasRects.forEachIndexed { idx, rect ->
-            val base = idx * 4
-            packedRectsUniform[base] = rect.left.toFloat()
-            packedRectsUniform[base + 1] = rect.top.toFloat()
-            packedRectsUniform[base + 2] = rect.width.toFloat()
-            packedRectsUniform[base + 3] = rect.height.toFloat()
-        }
-
-        val count = lastAtlasRects.size
-        while (levelLayers.size < count) {
-            levelLayers += graphicsContext.createGraphicsLayer()
-        }
-        while (levelLayers.size > count) {
-            graphicsContext.releaseGraphicsLayer(levelLayers.removeAt(levelLayers.lastIndex))
-        }
-
-        // Level 0: raw captured backdrop
-        val level0 = levelLayers[0]
-        level0.compositingStrategy = CompositingStrategy.Offscreen
-        level0.clip = true
-        level0.renderEffect = null
-        level0.record(
-            density = scope,
-            layoutDirection = scope.layoutDirection,
-            size = extent,
-            block = drawBaseBackdrop,
-        )
-
-        // Levels 1..N: 13-tap Compute13Tap downsample from level i-1
-        for (i in 1 until count) {
-            val prevRect = lastAtlasRects[i - 1]
-            val currRect = lastAtlasRects[i]
-            val dstSize = IntSize(currRect.width, currRect.height)
-            val downsampleShader = shaderCache.obtainRuntimeShader(
-                "MeluX.Mip13Tap.$i",
-                NativeMip13TapDownsampleShader,
-            )
-            downsampleShader.setFloatUniform("inputSize", prevRect.width.toFloat(), prevRect.height.toFloat())
-            downsampleShader.setFloatUniform("outputSize", currRect.width.toFloat(), currRect.height.toFloat())
-            downsampleShader.setFloatUniform("kernelOffsets", kernel.innerOffset, kernel.outerOffset)
-            downsampleShader.setFloatUniform(
-                "kernelWeights",
-                kernel.centerWeight,
-                kernel.innerWeight,
-                kernel.diagonalWeight,
-                kernel.outerWeight,
-            )
-            val layer = levelLayers[i]
-            layer.compositingStrategy = CompositingStrategy.Offscreen
-            layer.clip = true
-            layer.renderEffect = skikoRuntimeShaderFilter(downsampleShader, "content").toComposeRenderEffect()
-            val prevLayer = levelLayers[i - 1]
-            layer.record(
-                density = scope,
-                layoutDirection = scope.layoutDirection,
-                size = dstSize,
-            ) {
-                drawLayer(prevLayer)
-            }
-        }
-
-        // Pack all levels into a single contiguous Skia texture atlas
-        val packed = atlasLayer ?: graphicsContext.createGraphicsLayer().also { atlasLayer = it }
-        packed.compositingStrategy = CompositingStrategy.Offscreen
-        packed.clip = true
-        packed.renderEffect = null
-        packed.record(
-            density = scope,
-            layoutDirection = scope.layoutDirection,
-            size = lastAtlasSize,
-        ) {
-            for (i in 0 until count) {
-                val r = lastAtlasRects[i]
-                translate(r.left.toFloat(), r.top.toFloat()) {
-                    drawLayer(levelLayers[i])
-                }
-            }
-        }
-        return packed
-    }
-
-    /**
-     * Applies [NativeAtlasLiquidGlassShader] to the packed [atlas] and caches the final
-     * surface-sized offscreen [GraphicsLayer] for O(1) static-frame replay.
-     */
     fun materializeLiquidGlassOutput(
         scope: DrawScope,
-        atlas: GraphicsLayer,
+        baseSize: IntSize,
         shape: Shape,
         paddingPx: Float,
         blurRadiusPx: Float,
@@ -420,11 +346,14 @@ class SkikoMipPyramidSession(
         vibrancySaturation: Float,
         tint: Color,
         clearMaterial: Boolean,
+        drawBaseBackdrop: DrawScope.() -> Unit,
     ): GraphicsLayer {
-        val shader = shaderCache.obtainRuntimeShader("MeluX.AtlasLiquidGlass", NativeAtlasLiquidGlassShader)
-        shader.setFloatUniform("nativeAtlasBaseSize", lastBaseSize.width.toFloat(), lastBaseSize.height.toFloat())
-        shader.setFloatUniform("nativeAtlasRects", packedRectsUniform)
-        shader.setFloatUniform("nativeAtlasLastLevel", (lastAtlasRects.size - 1).coerceAtLeast(0).toFloat())
+        val extent = IntSize(baseSize.width.coerceAtLeast(2), baseSize.height.coerceAtLeast(2))
+        val mipInputs = buildSkiko13TapMipInputs(shaderCache)
+
+        val shader = shaderCache.obtainRuntimeShader("MeluX.MipLiquidGlass", NativeAtlasLiquidGlassShader)
+        shader.setFloatUniform("nativeAtlasBaseSize", extent.width.toFloat(), extent.height.toFloat())
+        shader.setFloatUniform("nativeAtlasLastLevel", 4f)
 
         shader.setFloatUniform("size", scope.size.width, scope.size.height)
         shader.setFloatUniform("cornerRadii", glassCornerRadii(shape, scope.size, scope.layoutDirection, scope))
@@ -447,27 +376,35 @@ class SkikoMipPyramidSession(
             "nativeAtlasFillWeights",
             0.9f * fillOpacity * darkF,
             0.9f * fillOpacity * (1f - darkF),
-            0.48f * fillOpacity,
+            0.50f * fillOpacity,
         )
         shader.setFloatUniform(
             "nativeAtlasOuterOpacity",
             if (clearMaterial || !refractionEnabled) 0f else 0.6f,
         )
         shader.setFloatUniform("chromaticEnabled", if (chromaticAberration && refractionEnabled) 1f else 0f)
-        shader.setFloatUniform("vibrancySaturation", vibrancySaturation)
+
+        val largeSurface = scope.size.minDimension / scope.density >= 72f
+        val face = if (clearMaterial) NativeGlassFaceRecipe.clear()
+        else NativeGlassFaceRecipe.regular(isDark = isDark, largeSurface = largeSurface)
+        val sat = if (vibrancySaturation > 0f) vibrancySaturation else face.saturation
+        shader.setFloatUniform("faceCurve", sat, face.black, face.white, face.luminanceRollOff)
+        shader.setColorUniform("faceFill", face.faceFill)
         shader.setColorUniform("surfaceTint", tint)
+
+        val effect = skikoMultiInputRuntimeShaderFilter(shader, NativeMipChildNames, mipInputs)
+            .toComposeRenderEffect()
 
         val out = outputLayer ?: graphicsContext.createGraphicsLayer().also { outputLayer = it }
         out.compositingStrategy = CompositingStrategy.Offscreen
         out.clip = true
-        out.renderEffect = skikoRuntimeShaderFilter(shader, "content").toComposeRenderEffect()
+        out.renderEffect = effect
         out.record(
             density = scope,
             layoutDirection = scope.layoutDirection,
-            size = lastBaseSize,
-        ) {
-            drawLayer(atlas)
-        }
+            size = extent,
+            block = drawBaseBackdrop,
+        )
         return out
     }
 
@@ -526,10 +463,6 @@ class SkikoMipPyramidSession(
     }
 
     fun release() {
-        levelLayers.forEach { graphicsContext.releaseGraphicsLayer(it) }
-        levelLayers.clear()
-        atlasLayer?.let { graphicsContext.releaseGraphicsLayer(it) }
-        atlasLayer = null
         outputLayer?.let { graphicsContext.releaseGraphicsLayer(it) }
         outputLayer = null
     }

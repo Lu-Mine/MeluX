@@ -15,6 +15,8 @@ import org.jetbrains.skia.BlendMode
 import org.jetbrains.skia.ColorFilter
 import org.jetbrains.skia.FilterTileMode
 import org.jetbrains.skia.ImageFilter
+import org.jetbrains.skia.Matrix33
+import org.jetbrains.skia.SamplingMode
 
 /**
  * Converts a [SkikoRuntimeShader] into a Skia [ImageFilter] whose [inputUniformName]
@@ -27,6 +29,35 @@ fun skikoRuntimeShaderFilter(
 ): ImageFilter = ImageFilter.makeRuntimeShader(
     runtimeShaderBuilder = shader.builder,
     shaderName = inputUniformName,
+    input = input,
+)
+
+/**
+ * Converts a multi-input [SkikoRuntimeShader] into a Skia [ImageFilter] binding multiple
+ * child [ImageFilter] branches (such as a 5-level 13-tap Mip Pyramid) directly in base coordinates.
+ */
+fun skikoMultiInputRuntimeShaderFilter(
+    shader: SkikoRuntimeShader,
+    childShaderNames: Array<String>,
+    inputs: Array<ImageFilter?>,
+): ImageFilter = ImageFilter.makeRuntimeShader(
+    runtimeShaderBuilder = shader.builder,
+    shaderNames = childShaderNames,
+    inputs = inputs,
+)
+
+/**
+ * Scales an [ImageFilter] branch using hardware bilinear sampling.
+ * Properly propagates Skia `onFilterBounds` so downsampled mip levels are never clipped.
+ */
+fun skikoScaleFilter(
+    scaleX: Float,
+    scaleY: Float = scaleX,
+    input: ImageFilter? = null,
+    samplingMode: SamplingMode = SamplingMode.LINEAR,
+): ImageFilter = ImageFilter.makeMatrixTransform(
+    matrix = Matrix33.makeScale(scaleX, scaleY),
+    mode = samplingMode,
     input = input,
 )
 

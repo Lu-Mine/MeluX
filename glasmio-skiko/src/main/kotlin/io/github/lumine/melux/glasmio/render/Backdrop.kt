@@ -245,19 +245,9 @@ fun Modifier.liquidGlassBackdrop(
                     ceil(size.height + padPx * 2f).toInt().coerceAtLeast(2),
                 )
                 val layer = if (useMip) {
-                    val maxLod = nativeGlassLod(
-                        maxOf(blurPx, if (style.clearMaterial) 0f else blurPx * (8f / 5f)),
-                    )
-                    val atlas = cache.mipPyramid.buildAtlas(
-                        scope = this,
-                        baseSize = baseSize,
-                        maxLod = maxLod,
-                    ) {
-                        backdrop.drawIntoConsumer(this, coords, padPx)
-                    }
                     cache.mipPyramid.materializeLiquidGlassOutput(
                         scope = this,
-                        atlas = atlas,
+                        baseSize = baseSize,
                         shape = shape,
                         paddingPx = padPx,
                         blurRadiusPx = blurPx,
@@ -271,7 +261,9 @@ fun Modifier.liquidGlassBackdrop(
                         vibrancySaturation = style.vibrancySaturation,
                         tint = style.tint,
                         clearMaterial = style.clearMaterial,
-                    )
+                    ) {
+                        backdrop.drawIntoConsumer(this, coords, padPx)
+                    }
                 } else {
                     cache.mipPyramid.materializeFallbackOutput(
                         scope = this,

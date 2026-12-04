@@ -7,7 +7,11 @@ package io.github.lumine.melux.glasmio.render
 
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import org.jetbrains.skia.Color
+import org.jetbrains.skia.Paint
+import org.jetbrains.skia.Rect as SkiaRect
 import org.jetbrains.skia.RuntimeEffect
+import org.jetbrains.skia.Surface
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -71,5 +75,60 @@ class SkikoShaderAndFieldTest {
         } finally {
             texture.close()
         }
+    }
+
+    @Test
+    fun mip13TapMultiInputDagProducesBlurredPixelsUnderTightClip() {
+        val w = 200
+        val h = 200
+        // High-contrast red/blue split base image
+        val baseSurface = Surface.makeRasterN32Premul(w, h)
+        val p = Paint()
+        p.color = Color.makeARGB(255, 255, 20, 40)
+        baseSurface.canvas.drawRect(SkiaRect.makeXYWH(0f, 0f, 100f, 200f), p)
+        p.color = Color.makeARGB(255, 20, 80, 255)
+        baseSurface.canvas.drawRect(SkiaRect.makeXYWH(100f, 0f, 100f, 200f), p)
+        val baseImg = baseSurface.makeImageSnapshot()
+
+        val cache = SkikoRuntimeShaderCacheImpl()
+        val mipInputs = buildSkiko13TapMipInputs(cache)
+        val glassShader = SkikoRuntimeShader(NativeAtlasLiquidGlassShader)
+        glassShader.setFloatUniform("nativeAtlasBaseSize", w.toFloat(), h.toFloat())
+        glassShader.setFloatUniform("nativeAtlasLastLevel", 4f)
+        glassShader.setFloatUniform("size", 120f, 120f)
+        glassShader.setFloatUniform("cornerRadii", floatArrayOf(24f, 24f, 24f, 24f))
+        glassShader.setFloatUniform("captureOrigin", 40f, 40f)
+        glassShader.setFloatUniform("pointScale", 1f)
+        glassShader.setFloatUniform("nativeAtlasRadii", 14f, 22f)
+        glassShader.setFloatUniform("nativeAtlasBlurParameters", -22f, 1f, 0.72f)
+        glassShader.setFloatUniform("nativeAtlasLensParameters", 0.05f, -12f, 0.1f, 6f)
+        glassShader.setFloatUniform("nativeAtlasFillWeights", 0f, 0.9f, 0.5f)
+        glassShader.setFloatUniform("nativeAtlasOuterOpacity", 0.6f)
+        glassShader.setFloatUniform("chromaticEnabled", 0f)
+        val lightFace = NativeGlassFaceRecipe.regular(isDark = false, largeSurface = true)
+        glassShader.setFloatUniform("faceCurve", lightFace.saturation, lightFace.black, lightFace.white, lightFace.luminanceRollOff)
+        glassShader.setColorUniform("faceFill", lightFace.faceFill)
+        glassShader.setColorUniform("surfaceTint", androidx.compose.ui.graphics.Color.Transparent)
+
+        val filter = skikoMultiInputRuntimeShaderFilter(glassShader, NativeMipChildNames, mipInputs)
+
+        // Draw under a tight clip (simulating Compose clipPath around the card!)
+        val outSurface = Surface.makeRasterN32Premul(w, h)
+        outSurface.canvas.save()
+        outSurface.canvas.clipRect(SkiaRect.makeXYWH(40f, 40f, 120f, 120f))
+        val glassPaint = Paint().apply { imageFilter = filter }
+        outSurface.canvas.saveLayer(SkiaRect.makeWH(w.toFloat(), h.toFloat()), glassPaint)
+        outSurface.canvas.drawImage(baseImg, 0f, 0f)
+        outSurface.canvas.restore()
+        outSurface.canvas.restore()
+
+        val outBmp = org.jetbrains.skia.Bitmap().apply { allocN32Pixels(w, h) }
+        assertTrue(outSurface.makeImageSnapshot().readPixels(outBmp, 0, 0))
+        // Check a pixel 12px left of the red/blue boundary (x=88, y=100): with 14px mip blur, blue MUST bleed strongly across!
+        val nearBoundaryPx = outBmp.getColor(88, 100)
+        val outR = (nearBoundaryPx ushr 16) and 0xFF
+        val outG = (nearBoundaryPx ushr 8) and 0xFF
+        val outB = nearBoundaryPx and 0xFF
+        assertTrue(outR > 160 && outG > 110 && outB > 130, "13-tap Mip DAG should frost & blend red+blue with Light face lift, got RGB=($outR,$outG,$outB)")
     }
 }

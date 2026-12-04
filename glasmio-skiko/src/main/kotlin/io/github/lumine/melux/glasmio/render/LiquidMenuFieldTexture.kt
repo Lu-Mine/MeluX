@@ -229,6 +229,8 @@ uniform float smoothing;
 uniform float height;
 uniform float amount;
 uniform float pointScale;
+uniform float4 faceCurve;
+uniform float4 faceFill;
 uniform float4 surfaceTint;
 uniform float highlightAlpha;
 """ + LiquidMorphFieldShader + NativeGlassRefractionFunctions + NativeGlassEdgeFunctions + NativeCasdfHighlightMaskFunctions + """
@@ -249,9 +251,15 @@ half4 main(float2 coord) {
     half4 base = sampleClamped(refracted);
     float3 rgb = float3(base.rgb) / max(float(base.a), 0.0001);
 
-    // Rec.709 vibrancy + tint
+    // Upstream QuartzCore Native Face Curve
     float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-    rgb = clamp(float3(luma) + 1.24 * (rgb - float3(luma)), 0.0, 1.0);
+    if (faceCurve.w > 0.0) {
+        float gain = clamp(1.0 - luma * faceCurve.w, 0.0, 1.0);
+        rgb = mix(float3(luma * gain), rgb * gain, 1.0 + 0.3 * (1.0 - gain));
+        luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    }
+    rgb = (luma * (faceCurve.z - faceCurve.y) + faceCurve.y) + (rgb - float3(luma)) * faceCurve.x;
+    rgb = mix(rgb, faceFill.rgb, faceFill.a);
     rgb = mix(rgb, surfaceTint.rgb, surfaceTint.a);
 
     // CASDF directional key/fill highlight directly on the morphed FP16 union field
