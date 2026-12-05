@@ -396,9 +396,7 @@ class SkikoMipPyramidSession(
             .toComposeRenderEffect()
 
         val out = outputLayer ?: graphicsContext.createGraphicsLayer().also { outputLayer = it }
-        out.compositingStrategy = CompositingStrategy.Offscreen
-        out.clip = true
-        out.renderEffect = effect
+        out.prepareOffscreenLayer(extent, renderEffect = effect, clip = true)
         out.record(
             density = scope,
             layoutDirection = scope.layoutDirection,
@@ -446,9 +444,7 @@ class SkikoMipPyramidSession(
         }
 
         val out = outputLayer ?: graphicsContext.createGraphicsLayer().also { outputLayer = it }
-        out.compositingStrategy = CompositingStrategy.Offscreen
-        out.clip = true
-        out.renderEffect = combinedFilter?.toComposeRenderEffect()
+        out.prepareOffscreenLayer(extent, renderEffect = combinedFilter?.toComposeRenderEffect(), clip = true)
         out.record(
             density = scope,
             layoutDirection = scope.layoutDirection,

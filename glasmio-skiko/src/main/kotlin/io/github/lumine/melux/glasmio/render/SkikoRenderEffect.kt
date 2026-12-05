@@ -9,8 +9,13 @@
 
 package io.github.lumine.melux.glasmio.render
 
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.RenderEffect
 import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.layer.CompositingStrategy
+import androidx.compose.ui.graphics.layer.GraphicsLayer
+import androidx.compose.ui.unit.IntSize
 import org.jetbrains.skia.BlendMode
 import org.jetbrains.skia.ColorFilter
 import org.jetbrains.skia.FilterTileMode
@@ -88,3 +93,21 @@ fun skikoColorFilter(
 ): ImageFilter = ImageFilter.makeColorFilter(colorFilter, input, crop = null)
 
 fun ImageFilter.toComposeRenderEffect(): RenderEffect = this.asComposeRenderEffect()
+
+/**
+ * Configures an offscreen [GraphicsLayer] with an explicit rectangular outline matching [size].
+ *
+ * Workaround for Compose Desktop [GraphicsLayer]: setting `clip = true` before `record(..., size)`
+ * causes `getOutline()` to cache a permanent `0x0` `internalOutline` from `IntSize.Zero`, clipping
+ * the entire layer away. Calling `setRectOutline` resets `internalOutline` on every size change.
+ */
+internal fun GraphicsLayer.prepareOffscreenLayer(
+    size: IntSize,
+    renderEffect: RenderEffect? = null,
+    clip: Boolean = true,
+) {
+    compositingStrategy = CompositingStrategy.Offscreen
+    setRectOutline(Offset.Zero, Size(size.width.toFloat(), size.height.toFloat()))
+    this.clip = clip
+    this.renderEffect = renderEffect
+}

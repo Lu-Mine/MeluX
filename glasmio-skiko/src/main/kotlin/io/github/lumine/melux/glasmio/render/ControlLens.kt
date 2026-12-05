@@ -187,9 +187,11 @@ fun Modifier.controlLensBackdrop(
                 ceil(size.height + padPx * 2f).toInt().coerceAtLeast(2),
             )
             val layer = cache.ensureLayer()
-            layer.compositingStrategy = CompositingStrategy.Offscreen
-            layer.clip = true
-            layer.renderEffect = skikoRuntimeShaderFilter(lensShader, "content").toComposeRenderEffect()
+            layer.prepareOffscreenLayer(
+                baseSize,
+                renderEffect = skikoRuntimeShaderFilter(lensShader, "content").toComposeRenderEffect(),
+                clip = true,
+            )
             layer.record(this, layoutDirection, baseSize) {
                 backdrop.drawIntoConsumer(this, coords, padPx)
             }

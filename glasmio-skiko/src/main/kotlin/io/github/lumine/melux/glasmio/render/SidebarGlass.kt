@@ -192,9 +192,7 @@ fun Modifier.sidebarGlassBackdrop(
 
                 // Step A: Record raw backdrop + horizontal mirror portal along adjoining content edge
                 val mirroredLayer = cache.ensureMirroredLayer()
-                mirroredLayer.compositingStrategy = CompositingStrategy.Offscreen
-                mirroredLayer.clip = true
-                mirroredLayer.renderEffect = null
+                mirroredLayer.prepareOffscreenLayer(baseSize, renderEffect = null, clip = true)
                 mirroredLayer.record(
                     density = this,
                     layoutDirection = layoutDirection,
@@ -279,16 +277,20 @@ fun Modifier.sidebarGlassBackdrop(
                 faceShader.setFloatUniform("sidebarWhiteFill", if (isDark) 0f else 0.22f)
 
                 val out = cache.ensureOutputLayer()
-                out.compositingStrategy = CompositingStrategy.Offscreen
-                out.clip = true
-                out.renderEffect = skikoMultiInputRuntimeShaderFilter(faceShader, NativeMipChildNames, mipInputs)
-                    .toComposeRenderEffect()
+                out.prepareOffscreenLayer(
+                    baseSize,
+                    renderEffect = skikoMultiInputRuntimeShaderFilter(faceShader, NativeMipChildNames, mipInputs)
+                        .toComposeRenderEffect(),
+                    clip = true,
+                )
                 out.record(this, layoutDirection, baseSize) {
                     drawLayer(mirroredLayer)
                 }
                 cache.cachedOutput = out
                 cache.cachedPadPx = padPx
-                cache.lastKey = key
+                if (coords?.isAttached == true && backdrop.layerCoordinates?.isAttached == true) {
+                    cache.lastKey = key
+                }
                 out
             }
 

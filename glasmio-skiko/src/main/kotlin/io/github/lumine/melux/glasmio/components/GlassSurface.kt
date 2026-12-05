@@ -46,6 +46,7 @@ import io.github.lumine.melux.glasmio.render.SkikoLiquidMenuFieldTexture
 import io.github.lumine.melux.glasmio.render.SkikoRuntimeShaderCacheImpl
 import io.github.lumine.melux.glasmio.render.bindLiquidMenuField
 import io.github.lumine.melux.glasmio.render.liquidGlassBackdrop
+import io.github.lumine.melux.glasmio.render.prepareOffscreenLayer
 import io.github.lumine.melux.glasmio.render.skikoBlurFilter
 import io.github.lumine.melux.glasmio.render.skikoRuntimeShaderFilter
 import io.github.lumine.melux.glasmio.render.toComposeRenderEffect
@@ -180,11 +181,13 @@ fun LiquidMorphSurface(
                 // Stage 1: Capture & blur backdrop in offscreen layer
                 val blurPx = blurRadius.toPx()
                 val blurredBackdrop = state.ensureBlurLayer()
-                blurredBackdrop.compositingStrategy = CompositingStrategy.Offscreen
-                blurredBackdrop.clip = true
-                blurredBackdrop.renderEffect = if (blurPx > 0.5f) {
-                    skikoBlurFilter(blurPx, blurPx).toComposeRenderEffect()
-                } else null
+                blurredBackdrop.prepareOffscreenLayer(
+                    baseSize,
+                    renderEffect = if (blurPx > 0.5f) {
+                        skikoBlurFilter(blurPx, blurPx).toComposeRenderEffect()
+                    } else null,
+                    clip = true,
+                )
                 blurredBackdrop.record(this, layoutDirection, baseSize) {
                     backdrop.drawIntoConsumer(this, state.coordinates, padPx)
                 }
@@ -222,9 +225,11 @@ fun LiquidMorphSurface(
                 bindLiquidMenuField(shader, state.fieldTexture)
 
                 val morphLayer = state.ensureMorphLayer()
-                morphLayer.compositingStrategy = CompositingStrategy.Offscreen
-                morphLayer.clip = true
-                morphLayer.renderEffect = skikoRuntimeShaderFilter(shader, "content").toComposeRenderEffect()
+                morphLayer.prepareOffscreenLayer(
+                    baseSize,
+                    renderEffect = skikoRuntimeShaderFilter(shader, "content").toComposeRenderEffect(),
+                    clip = true,
+                )
                 morphLayer.record(this, layoutDirection, baseSize) {
                     drawLayer(blurredBackdrop)
                 }

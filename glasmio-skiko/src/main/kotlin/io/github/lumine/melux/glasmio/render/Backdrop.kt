@@ -282,7 +282,9 @@ fun Modifier.liquidGlassBackdrop(
                 }
                 cache.cachedOutput = layer
                 cache.cachedPadPx = padPx
-                cache.lastKey = signature
+                if (coords?.isAttached == true && backdrop.layerCoordinates?.isAttached == true) {
+                    cache.lastKey = signature
+                }
                 layer
             }
 

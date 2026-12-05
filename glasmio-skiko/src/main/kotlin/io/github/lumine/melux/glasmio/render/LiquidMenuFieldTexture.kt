@@ -103,7 +103,7 @@ class SkikoLiquidMenuFieldTexture {
             height = field.height,
             colorType = ColorType.RGBA_F16,
             alphaType = ColorAlphaType.UNPREMUL,
-            colorSpace = ColorSpace.sRGBLinear,
+            colorSpace = null,
         )
         val newImage = Image.makeRaster(info, stagingBytes, rowBytes)
         val newShader = newImage.makeShader(
