@@ -17,7 +17,6 @@ dependencyResolutionManagement {
 rootProject.name = "MeluX"
 
 include(":glasmio-skiko")
-include(":poc-desktop")
 include(":melux-core")
 include(":melux-source")
 include(":melux-windows")

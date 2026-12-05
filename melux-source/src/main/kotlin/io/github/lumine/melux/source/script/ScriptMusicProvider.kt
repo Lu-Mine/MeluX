@@ -43,6 +43,10 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -79,6 +83,9 @@ class ScriptMusicProvider internal constructor(
     override val features: Map<String, Set<String>> = manifest.features
     val configFields: List<PluginConfigField> get() = manifest.config
 
+    /** Opaque per-session cache namespace; never exposes credentials or raw account identifiers. */
+    val cacheScope: String get() = sessionFingerprint(state()) ?: "anonymous"
+
     private val sessionRevision = MutableStateFlow(sessionFingerprint(state()))
     override val accountRevision: Flow<String?> = sessionRevision.asStateFlow()
 
@@ -106,12 +113,23 @@ class ScriptMusicProvider internal constructor(
     /** Downloads one artwork URL through this source's grants into the host cache. */
     suspend fun artwork(url: String): File? {
         if (url.isBlank()) return null
-        return runCatching { network.artwork(url, artworkDirectory) { ensureCurrent() } }.getOrNull()
+        return try {
+            network.artwork(url, artworkDirectory, ::ensureCurrent)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
     }
 
     override suspend fun getTrack(ref: TrackRef): Track? {
         requireRef(ref)
-        val result = invoke("catalog.track", JsonObject().apply { addProperty("trackId", ref.trackId) })
+        val result = try {
+            invoke("catalog.track", refParams("trackId", ref))
+        } catch (error: SourceException) {
+            if (error.code == SourceErrorCode.NOT_FOUND) return null
+            throw error
+        }
         if (result.isJsonNull) return null
         return parser.track(result.asJsonObject).also { if (it.ref != ref) invalid() }
     }
@@ -123,13 +141,8 @@ class ScriptMusicProvider internal constructor(
             if (manifest.apiVersion >= 2) addProperty("type", type.wireName)
         }
         val result = invoke("catalog.search", params).asJsonObject
-        return if (manifest.apiVersion >= 2) {
-            parser.page(result, page) { parser.item(it, type) }
-        } else {
-            SourcePage(
-                items = result.getAsJsonArray("items")?.take(page.limit)?.map { SourceItem.TrackItem(parser.track(it.asJsonObject)) }.orEmpty(),
-                hasMore = result.get("hasMore")?.asBoolean ?: false,
-            )
+        return parser.page(result, page) {
+            if (manifest.apiVersion == 1) SourceItem.TrackItem(parser.track(it)) else parser.item(it, type)
         }
     }
 
@@ -177,18 +190,16 @@ class ScriptMusicProvider internal constructor(
     }
 
     override suspend fun account(): SourceAccount? {
-        val result = try {
-            invoke("account.get", JsonObject())
-        } catch (error: SourceException) {
-            if (error.code in setOf(SourceErrorCode.AUTH_REQUIRED, SourceErrorCode.AUTH_EXPIRED)) {
-                verifiedAccountId = null
-                return null
+        return try {
+            withOperation("account.get", readOnlyStorage = false) {
+                val result = invokeOnce("account.get", JsonObject(), false)
+                val account = if (result.isJsonNull) null else parser.account(result.asJsonObject, instanceId, version)
+                verifiedAccountId = account?.ref?.accountId?.value
+                account
             }
-            throw error
+        } catch (error: SourceException) {
+            if (error.code in AUTH_ERRORS) null else throw error
         }
-        val account = if (result.isJsonNull) null else parser.account(result.asJsonObject, instanceId, version)
-        verifiedAccountId = account?.ref?.accountId?.value
-        return account
     }
 
     override suspend fun library(collection: LibraryCollection, page: PageRequest): SourcePage<SourceItem> {
@@ -239,17 +250,32 @@ class ScriptMusicProvider internal constructor(
         operation: String,
         params: JsonObject,
         readOnlyStorage: Boolean = isConcurrentRead(operation),
-    ): JsonElement {
-        ensureCurrent()
-        if (operation !in manifest.capabilities) throw SourceException(SourceErrorCode.UNSUPPORTED)
-        when (status) {
-            SourceStatus.READY -> Unit
-            SourceStatus.NEEDS_CONFIGURATION -> throw SourceException(SourceErrorCode.AUTH_REQUIRED)
-            SourceStatus.INCOMPATIBLE -> throw SourceException(SourceErrorCode.UNSUPPORTED)
-            else -> throw SourceException(SourceErrorCode.MISSING_PROVIDER)
+    ): JsonElement = withOperation(operation, readOnlyStorage) { invokeOnce(operation, params, readOnlyStorage) }
+
+    private suspend fun <T> withOperation(operation: String, readOnlyStorage: Boolean, block: suspend () -> T): T {
+        suspend fun run(): T = try {
+            ensureCurrent()
+            if (operation !in manifest.capabilities) throw SourceException(SourceErrorCode.UNSUPPORTED)
+            when (status) {
+                SourceStatus.READY -> block()
+                SourceStatus.NEEDS_CONFIGURATION -> throw SourceException(SourceErrorCode.AUTH_REQUIRED)
+                SourceStatus.INCOMPATIBLE -> throw SourceException(SourceErrorCode.UNSUPPORTED)
+                else -> throw SourceException(SourceErrorCode.MISSING_PROVIDER)
+            }
+        } catch (error: SourceException) {
+            if (error.code in AUTH_ERRORS) verifiedAccountId = null
+            throw error
         }
-        ensureCurrent()
-        return if (readOnlyStorage) invokeOnce(operation, params, true) else operations.withLock { invokeOnce(operation, params, false) }
+
+        return try {
+            withTimeout(ScriptRuntime.OPERATION_TIMEOUT_MS) {
+                if (readOnlyStorage) run() else operations.withLock { run() }
+            }
+        } catch (_: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            ensureCurrent()
+            throw SourceException(SourceErrorCode.TIMEOUT)
+        }
     }
 
     private suspend fun invokeOnce(operation: String, params: JsonObject, readOnlyStorage: Boolean): JsonElement {
@@ -257,7 +283,11 @@ class ScriptMusicProvider internal constructor(
         repeat(MAX_SEGMENTS) { segment ->
             val before = state()
             val inputStorage = before.storage.filterKeys { it !in manifest.discardStorageKeys }
-            if (!readOnlyStorage && inputStorage != before.storage) saveState(before.copy(storage = inputStorage))
+            if (!readOnlyStorage && inputStorage != before.storage) {
+                currentCoroutineContext().ensureActive()
+                ensureCurrent()
+                saveState(before.copy(storage = inputStorage))
+            }
             val call = runtime.invoke(
                 script = script,
                 manifest = manifest,
@@ -270,14 +300,13 @@ class ScriptMusicProvider internal constructor(
                 readOnlyStorage = readOnlyStorage,
                 ensureCurrent = ::ensureCurrent,
             )
+            currentCoroutineContext().ensureActive()
+            ensureCurrent()
             call.storage?.let { values ->
-                if (readOnlyStorage) {
-                    if (values != inputStorage) invalid()
-                } else {
-                    val next = before.copy(storage = values.filterKeys { it !in manifest.discardStorageKeys })
-                    saveState(next)
-                    sessionRevision.value = sessionFingerprint(next)
-                }
+                val next = before.copy(storage = values.filterKeys { it !in manifest.discardStorageKeys })
+                ensureCurrent()
+                saveState(next)
+                sessionRevision.value = sessionFingerprint(next)
             }
             val value = call.result.takeIf { it.isJsonObject }?.asJsonObject
             val control = value?.get("hostEffect")?.takeIf { it.isJsonObject }?.asJsonObject
@@ -388,6 +417,7 @@ class ScriptMusicProvider internal constructor(
 
     private companion object {
         const val MAX_SEGMENTS = 9
-        val IMAGE_KEYS = setOf("avatarUrl", "backgroundUrl", "coverUrl", "picUrl", "artworkUrl", "avatarBadgeUrl", "imageUrl")
+        val AUTH_ERRORS = setOf(SourceErrorCode.AUTH_REQUIRED, SourceErrorCode.AUTH_EXPIRED)
+        val IMAGE_KEYS = setOf("avatarUrl", "backgroundUrl", "coverUrl", "picUrl", "artworkUrl", "avatarBadgeUrl", "imageUrl", "iconUrl")
     }
 }

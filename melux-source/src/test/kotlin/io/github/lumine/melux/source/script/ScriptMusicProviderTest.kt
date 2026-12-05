@@ -1,6 +1,10 @@
 package io.github.lumine.melux.source.script
 
+import com.google.gson.JsonParser
 import io.github.lumine.melux.core.model.ContentType
+import io.github.lumine.melux.core.model.PageRequest
+import io.github.lumine.melux.core.model.SourceFeedTarget
+import io.github.lumine.melux.core.model.TrackRef
 import io.github.lumine.melux.core.model.SourceErrorCode
 import io.github.lumine.melux.core.model.SourceException
 import io.github.lumine.melux.core.model.SourceStatus
@@ -10,7 +14,13 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runTest
 
 class ScriptMusicProviderTest {
     private fun manager(root: java.nio.file.Path) = SourceManager(
@@ -42,6 +52,112 @@ class ScriptMusicProviderTest {
 
         assertEquals(track.ref, provider.getTrack(track.ref)?.ref)
         assertNull(provider.getTrack(io.github.lumine.melux.core.model.TrackRef(provider.id, "missing")))
+    }
+
+    @Test
+    fun `legacy search enforces page size and explicit missing tracks return null`() = runBlocking {
+        val root = Files.createTempDirectory("melux-source")
+        val script = """
+            globalThis.sourcePlugin = {
+                'catalog.search'() { return {items: [{trackId: 'a', title: 'A'}, {trackId: 'b', title: 'B'}]}; },
+                'catalog.track'() { return {error: 'NOT_FOUND'}; }
+            };
+        """.trimIndent()
+        val provider = install(root, PluginPackageFixtures.apiOneManifest, script).installed.value.single()
+        val error = assertFailsWith<SourceException> { provider.search("", ContentType.TRACK, PageRequest(limit = 1)) }
+        assertEquals(SourceErrorCode.INVALID_RESPONSE, error.code)
+        assertNull(provider.getTrack(TrackRef(provider.id, "missing")))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `continuations share the original operation deadline`() = runTest {
+        var segments = 0
+        val provider = ScriptMusicProvider(
+            manifest = PluginManifest.parse(PluginPackageFixtures.apiOneManifest),
+            script = """globalThis.sourcePlugin = { 'catalog.search'() {
+                return {hostEffect: {type: 'source.continue', parameters: {}}, continuation: 'next'};
+            } };""",
+            runtime = ScriptRuntime {
+                segments++
+                advanceTimeBy(7_001)
+                HostDevice.system("test")
+            },
+            network = ScriptNetworkPolicy(emptyList()),
+            state = { PluginState() },
+            saveState = { error("No storage expected") },
+            isCurrent = { true },
+            artworkDirectory = Files.createTempDirectory("melux-source").toFile(),
+        )
+        val error = assertFailsWith<SourceException> { provider.search("", ContentType.TRACK) }
+        assertEquals(SourceErrorCode.TIMEOUT, error.code)
+        assertEquals(3, segments)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `waiting for a serialized operation spends the next callers budget`() = runTest {
+        lateinit var provider: ScriptMusicProvider
+        lateinit var queued: Deferred<SourceException>
+        var calls = 0
+        provider = ScriptMusicProvider(
+            manifest = PluginManifest.parse(PluginPackageFixtures.apiOneManifest),
+            script = """globalThis.sourcePlugin = { 'catalog.search'() { return {items: []}; } };""",
+            runtime = ScriptRuntime {
+                if (++calls == 1) {
+                    queued = async(start = CoroutineStart.UNDISPATCHED) {
+                        assertFailsWith<SourceException> { provider.search("second", ContentType.TRACK) }
+                    }
+                    advanceTimeBy(13_000)
+                } else {
+                    advanceTimeBy(8_000)
+                }
+                HostDevice.system("test")
+            },
+            network = ScriptNetworkPolicy(emptyList()), state = { PluginState() },
+            saveState = { error("No storage expected") }, isCurrent = { true },
+            artworkDirectory = Files.createTempDirectory("melux-source").toFile(),
+        )
+        assertTrue(provider.search("first", ContentType.TRACK).items.isEmpty())
+        assertEquals(SourceErrorCode.TIMEOUT, queued.await().code)
+        assertEquals(2, calls)
+    }
+
+    @Test
+    fun `authentication failures clear account identity while transport failures retain it`() = runBlocking {
+        val root = Files.createTempDirectory("melux-source")
+        val script = """
+            globalThis.sourcePlugin = {
+                'account.get'() { return {accountId: '42', displayName: 'Tester'}; },
+                'catalog.search'(p) { return {error: p.query}; },
+                'feature.invoke'(p, context) { return context.account.userId || null; }
+            };
+        """.trimIndent()
+        val provider = install(root, PluginPackageFixtures.apiTwoManifest, script).installed.value.single()
+        assertEquals("42", provider.account()?.ref?.accountId?.value)
+        for (code in listOf(SourceErrorCode.NETWORK, SourceErrorCode.AUTH_EXPIRED)) {
+            assertEquals(code, assertFailsWith<SourceException> { provider.search(code.name, ContentType.TRACK) }.code)
+            val account = provider.invokeFeature("login", "sessionState")
+            if (code == SourceErrorCode.NETWORK) assertEquals("42", account.asString) else assertTrue(account.isJsonNull)
+        }
+    }
+
+    @Test
+    fun `podcast queue parameters preserve the feed and route parameters remain bounded`() {
+        val parser = ScriptContentParser("source", 2, emptySet(), mapOf("discovery" to setOf("homePlayback")), setOf("home"))
+        fun card(target: String) = parser.feed(JsonParser.parseString("""
+            {"sections":[{"id":"a","title":"","layout":"hero","items":[],"cards":[
+              {"id":"episode","title":"Podcast","target":$target}]}]}
+        """).asJsonObject).sections.single().cards.single()
+        val queue = card("""{"kind":"queue","feature":"discovery","action":"homePlayback","parameters":
+            {"kind":"inlinePodcast","track":{"trackId":"song","title":"Episode"}}}""")
+        assertEquals(mapOf("kind" to "inlinePodcast"), (queue.target as SourceFeedTarget.Queue).parameters)
+        fun route(count: Int): SourceFeedTarget {
+            val fields = (1..count).joinToString(",") { "\"p$it\":\"ok\"" }
+            return card("""{"kind":"route","route":"home","parameters":{$fields}}""").target
+        }
+        assertEquals(10, (route(10) as SourceFeedTarget.Route).parameters.size)
+        assertEquals(SourceErrorCode.INVALID_RESPONSE, assertFailsWith<SourceException> { route(11) }.code)
     }
 
     @Test
@@ -89,6 +205,7 @@ class ScriptMusicProviderTest {
         }
         assertEquals(SourceErrorCode.MISSING_PROVIDER, disabled.code)
         assertFailsWith<kotlinx.coroutines.CancellationException> { provider.search("mock", ContentType.TRACK) }
+        assertFailsWith<kotlinx.coroutines.CancellationException> { provider.artwork("https://api.example.com/cover") }
 
         manager.uninstall("org.melux.test.mock")
         assertNull(manager.provider("org.melux.test.mock"))

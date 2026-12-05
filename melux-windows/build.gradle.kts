@@ -10,9 +10,13 @@ dependencies {
     implementation(project(":melux-core"))
     implementation(project(":melux-source"))
     implementation(project(":glasmio-skiko"))
-    implementation(libs.koin.compose)
+    // `SourceFeatureCapability.invokeFeature` takes a Gson `JsonObject`; melux-source keeps Gson internal.
+    implementation(libs.gson)
     implementation(libs.zxing.core)
     implementation(libs.kotlinx.coroutines.swing)
+
+    testImplementation(kotlin("test"))
+    testImplementation(libs.kotlinx.coroutines.test)
 }
 
 compose.desktop {
@@ -25,4 +29,8 @@ compose.desktop {
             packageVersion = "0.2.0"
         }
     }
+}
+
+tasks.test {
+    useJUnitPlatform()
 }

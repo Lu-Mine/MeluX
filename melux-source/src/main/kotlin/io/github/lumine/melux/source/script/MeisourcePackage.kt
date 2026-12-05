@@ -4,6 +4,10 @@ import io.github.lumine.melux.core.model.SourceErrorCode
 import io.github.lumine.melux.core.model.SourceException
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 
@@ -28,29 +32,38 @@ class MeisourcePackage internal constructor(
         private val textFiles = setOf("manifest.json", "index.js", "LICENSE", "NOTICE")
 
         fun read(file: File): MeisourcePackage {
-            if (!file.isFile) throw SourceException(SourceErrorCode.NOT_FOUND, "Source package is missing")
-            return read(file.readBytes())
+            return try {
+                read(Files.newInputStream(file.toPath()).buffered())
+            } catch (_: NoSuchFileException) {
+                throw SourceException(SourceErrorCode.NOT_FOUND, "Source package is missing")
+            } catch (_: IOException) {
+                throw SourceException(SourceErrorCode.INVALID_RESPONSE, "Unreadable source package")
+            }
         }
 
-        fun read(bytes: ByteArray): MeisourcePackage {
+        fun read(bytes: ByteArray): MeisourcePackage = try {
+            read(bytes.inputStream())
+        } catch (_: IOException) {
+            invalid()
+        }
+
+        private fun read(input: InputStream): MeisourcePackage {
             val entries = LinkedHashMap<String, ByteArray>()
             var total = 0
-            ZipInputStream(bytes.inputStream()).use { zip ->
+            ZipInputStream(input).use { zip ->
                 while (true) {
                     val entry: ZipEntry = zip.nextEntry ?: break
                     val name = entry.name
-                    if (entry.isDirectory || name in entries) invalid()
+                    if (entries.size >= MAX_ENTRIES || entry.isDirectory || name in entries) invalid()
                     val limit = when {
                         name == "index.js" -> MAX_SCRIPT_BYTES
                         name in textFiles -> MAX_TEXT_BYTES
                         assetPattern.matches(name) -> MAX_ASSET_BYTES
                         else -> invalid()
                     }
-                    val content = zip.readBounded(limit)
+                    val content = zip.readBounded(minOf(limit, MAX_TOTAL_BYTES - total))
                     total += content.size
-                    if (total > MAX_TOTAL_BYTES) invalid()
                     entries[name] = content
-                    if (entries.size > MAX_ENTRIES) invalid()
                 }
             }
             val manifestJson = entries["manifest.json"]?.toString(Charsets.UTF_8) ?: invalid()

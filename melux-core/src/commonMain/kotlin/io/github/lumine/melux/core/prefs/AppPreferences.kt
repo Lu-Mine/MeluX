@@ -1,9 +1,11 @@
 package io.github.lumine.melux.core.prefs
 
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -21,8 +23,10 @@ class AppPreferences(private val store: DataStore<Preferences>) {
         preferences[SIDEBAR_COLLAPSED] = collapsed
     }
 
-    private companion object {
-        val DEFAULT_PROVIDER = stringPreferencesKey("default_provider_id")
-        val SIDEBAR_COLLAPSED = booleanPreferencesKey("sidebar_collapsed")
+    companion object {
+        val corruptionHandler = ReplaceFileCorruptionHandler<Preferences> { emptyPreferences() }
+
+        private val DEFAULT_PROVIDER = stringPreferencesKey("default_provider_id")
+        private val SIDEBAR_COLLAPSED = booleanPreferencesKey("sidebar_collapsed")
     }
 }

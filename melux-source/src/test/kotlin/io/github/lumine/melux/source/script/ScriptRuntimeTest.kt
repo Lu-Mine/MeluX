@@ -3,12 +3,21 @@ package io.github.lumine.melux.source.script
 import com.google.gson.JsonObject
 import io.github.lumine.melux.core.model.SourceErrorCode
 import io.github.lumine.melux.core.model.SourceException
+import java.nio.file.Files
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
 
 class ScriptRuntimeTest {
@@ -98,6 +107,10 @@ class ScriptRuntimeTest {
         val invocation = invoke(writing, storage = mapOf("cookie" to "existing"))
         assertEquals(mapOf("cookie" to "existing"), invocation.storage)
 
+        val readOnlyError = assertFailsWith<SourceException> { invoke(writing, readOnlyStorage = true) }
+        assertEquals(SourceErrorCode.INVALID_RESPONSE, readOnlyError.code)
+        assertNull(invoke(writing, storage = mapOf("cookie" to "existing"), readOnlyStorage = true).storage)
+
         val observing = """
             globalThis.sourcePlugin = {
               'catalog.search': function (params, context) {
@@ -166,9 +179,91 @@ class ScriptRuntimeTest {
     }
 
     @Test
+    fun `heap exhaustion during a loaded operation fails the plugin`() = runBlocking {
+        val error = assertFailsWith<SourceException> {
+            invoke("globalThis.sourcePlugin = { 'catalog.search'() { return new ArrayBuffer(40 * 1024 * 1024); } }")
+        }
+        assertEquals(SourceErrorCode.PLUGIN, error.code)
+    }
+
+    @Test
+    fun `rejects cache requests and oversized continuation parameters before dispatch`() = runBlocking {
+        val script = "globalThis.sourcePlugin = { 'catalog.search'() { return { request: { cache: false } }; } }"
+        val error = assertFailsWith<SourceException> { invoke(script) }
+        assertEquals(SourceErrorCode.INVALID_RESPONSE, error.code)
+
+        val continued = params("padding" to "界".repeat(90_000), "\$continuation" to "state")
+        val oversized = assertFailsWith<SourceException> {
+            invoke("globalThis.sourcePlugin = { 'catalog.search'() { return true; } }", parameters = continued)
+        }
+        assertEquals(SourceErrorCode.INVALID_RESPONSE, oversized.code)
+    }
+
+    @Test
+    fun `separate runtime instances share four isolate slots and release them on cancellation`() = runBlocking {
+        val admitted = Channel<Int>(Channel.UNLIMITED)
+        val release = CompletableDeferred<Unit>()
+        val script = "globalThis.sourcePlugin = { 'catalog.search'() { return { request: {} }; }, onResponse() { return true; } }"
+        val calls = (1..5).map { id ->
+            async(start = CoroutineStart.UNDISPATCHED) {
+                ScriptRuntime { HostDevice.system(id.toString()) }.invoke(
+                    script, manifest, "catalog.search", JsonObject(), emptyMap(), emptyMap(),
+                    request = {
+                        admitted.send(id)
+                        release.await()
+                        JsonObject()
+                    },
+                )
+            }
+        }
+        val active = List(4) { admitted.receive() }
+        assertTrue(admitted.tryReceive().isFailure)
+        calls[active.first() - 1].cancel()
+        assertTrue(admitted.receive() !in active)
+        release.complete(Unit)
+        calls.filterNot { it.isCancelled }.forEach { assertTrue(it.await().result.asBoolean) }
+    }
+
+    @Test
+    fun `codec validation failures survive asynchronous OkHttp dispatch`() = runBlocking {
+        val policy = ScriptNetworkPolicy(listOf("api.example.com"), setOf("netease.transport"))
+        val frame = params("url" to "https://api.example.com/", "sdk" to "netease.transport").apply {
+            add("sdkConfig", params("mode" to "invalid"))
+        }
+        val error = assertFailsWith<SourceException> { policy.request(frame) }
+        assertEquals(SourceErrorCode.INVALID_RESPONSE, error.code)
+        assertNull(scriptErrorResponse(error, allowed = true))
+        assertEquals("RESPONSE_TOO_LARGE", scriptErrorResponse(SourceResponseSizeException(), true)?.get("error")?.asString)
+    }
+
+    @Test
     fun `a broken script fails the plugin instead of the host`() = runBlocking {
         val error = assertFailsWith<SourceException> { invoke("globalThis.sourcePlugin = {") }
         assertEquals(SourceErrorCode.PLUGIN, error.code)
+    }
+
+    @Test
+    fun `first access persists one installation ID per source across concurrent managers`() = runBlocking {
+        val directory = Files.createTempDirectory("melux-installation-ids")
+        try {
+            val start = CompletableDeferred<Unit>()
+            val calls = List(16) {
+                async(Dispatchers.IO) {
+                    val manager = InstallationIds(directory)
+                    start.await()
+                    manager.of("alpha")
+                }
+            }
+            start.complete(Unit)
+            val id = calls.awaitAll().distinct().single()
+            assertEquals(id, UUID.fromString(id).toString())
+            val reopened = InstallationIds(directory)
+            assertEquals(id, reopened.of("alpha"))
+            assertNotEquals(id, reopened.of("beta"))
+            assertEquals("melux", HostDevice.system(id).processName)
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
     }
 
     @Test

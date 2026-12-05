@@ -38,17 +38,25 @@ class ScriptRuntime(private val device: (String) -> HostDevice) {
     ): ScriptInvocation {
         ensureCurrent()
         if (!manifest.supported) throw SourceException(SourceErrorCode.UNSUPPORTED, "Unsupported source API version")
+        if (params.has("\$continuation") && params.toString().toByteArray(Charsets.UTF_8).size > MAX_RESULT_BYTES) {
+            throw SourceException(SourceErrorCode.INVALID_RESPONSE, "Source continuation parameters exceeded their limit")
+        }
         val resultLimit = scriptResultLimit(manifest, operation, params)
         var phase = Phase.LOAD
         try {
             return withTimeout(OPERATION_TIMEOUT_MS) {
-                SourceIsolate().use { isolate ->
+                SourceIsolate.withIsolate { isolate ->
+                    ensureCurrent()
                     isolate.evaluate(script + "\n;'loaded';", manifest.entry, resultLimit)
+                    val context = newContext(manifest, configuration, storage, verifiedUserId, readOnlyStorage)
                     var response: JsonObject? = null
                     var state: JsonElement? = null
                     repeat(MAX_HOPS) { hop ->
                         ensureCurrent()
-                        val context = newContext(manifest, configuration, storage, verifiedUserId, readOnlyStorage)
+                        context.addProperty(
+                            "secureRandomBase64",
+                            Base64.getEncoder().encodeToString(ByteArray(SECURE_RANDOM_BYTES).also(entropy::nextBytes)),
+                        )
                         val expression = if (response == null) {
                             "__p[${gson.toJson(operation)}]($params,$context)"
                         } else {
@@ -88,9 +96,17 @@ class ScriptRuntime(private val device: (String) -> HostDevice) {
                                 if (values.size() > MAX_STORAGE_KEYS || values.toString().toByteArray().size > MAX_STORAGE_BYTES) {
                                     throw SourceException(SourceErrorCode.INVALID_RESPONSE, "Source storage limit exceeded")
                                 }
-                                values.entrySet().associate { it.key to it.value.asString }
+                                values.entrySet().associate { (key, value) ->
+                                    if (!value.isJsonPrimitive || !value.asJsonPrimitive.isString) {
+                                        throw SourceException(SourceErrorCode.INVALID_RESPONSE)
+                                    }
+                                    key to value.asString
+                                }.also {
+                                    if (readOnlyStorage && it != storage) throw SourceException(SourceErrorCode.INVALID_RESPONSE)
+                                }
                             }
-                            return@withTimeout ScriptInvocation(envelope?.get("result") ?: result, updated)
+                            ensureCurrent()
+                            return@withIsolate ScriptInvocation(envelope?.get("result") ?: result, updated.takeUnless { readOnlyStorage })
                         }
                     }
                     throw SourceException(SourceErrorCode.PLUGIN, "Source request limit exceeded")
@@ -131,10 +147,6 @@ class ScriptRuntime(private val device: (String) -> HostDevice) {
         if (readOnlyStorage) addProperty("readOnlyStorage", true)
         add("config", gson.toJsonTree(configuration))
         add("storage", gson.toJsonTree(storage.takeIf { manifest.permissions.storage }.orEmpty()))
-        addProperty(
-            "secureRandomBase64",
-            Base64.getEncoder().encodeToString(ByteArray(SECURE_RANDOM_BYTES).also(entropy::nextBytes)),
-        )
         add("device", gson.toJsonTree(device(manifest.instanceId)))
     }
 
@@ -186,6 +198,9 @@ internal fun parseScriptResult(raw: String, maximumBytes: Int = ScriptRuntime.MA
     val returned = envelope?.get("result") ?: result
     val hostEffect = returned.takeIf(JsonElement::isJsonObject)?.asJsonObject?.has("hostEffect") == true
     if ((envelope?.has("request") == true || hostEffect) && size > ScriptRuntime.MAX_RESULT_BYTES) {
+        throw SourceException(SourceErrorCode.INVALID_RESPONSE)
+    }
+    if (envelope?.get("request")?.takeIf { it.isJsonObject }?.asJsonObject?.has("cache") == true) {
         throw SourceException(SourceErrorCode.INVALID_RESPONSE)
     }
     for (key in listOf("state", "storage")) envelope?.get(key)?.let { state -> boundedJson(state) }

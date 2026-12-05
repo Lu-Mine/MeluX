@@ -67,8 +67,16 @@ class ScriptNetworkPolicy(
         })
         .addInterceptor(object : Interceptor {
             override fun intercept(chain: Interceptor.Chain): Response {
-                validateUrl(chain.request().url.toString())
-                return chain.proceed(chain.request())
+                // AsyncCall only delivers IOExceptions to the callback. Preserve policy and
+                // codec failures here before OkHttp treats them as uncaught interceptor errors.
+                return try {
+                    validateUrl(chain.request().url.toString())
+                    chain.proceed(chain.request())
+                } catch (error: SourceException) {
+                    throw SourceCallIOException(error)
+                } catch (cancelled: CancellationException) {
+                    throw SourceCallIOException(cancelled)
+                }
             }
         })
         .build()
@@ -245,9 +253,16 @@ class ScriptNetworkPolicy(
         }
     }
 
-    private fun networkFailure(error: IOException): Throwable = when (error) {
-        is InterruptedIOException -> SourceException(SourceErrorCode.TIMEOUT)
-        else -> SourceException(SourceErrorCode.NETWORK)
+    private class SourceCallIOException(val original: Exception) : IOException(original)
+
+    private fun networkFailure(error: IOException): Throwable {
+        val sourceFailure = generateSequence<Throwable>(error) { it.cause }
+            .filterIsInstance<SourceCallIOException>().firstOrNull()
+        return sourceFailure?.original ?: if (error is InterruptedIOException) {
+            SourceException(SourceErrorCode.TIMEOUT)
+        } else {
+            SourceException(SourceErrorCode.NETWORK)
+        }
     }
 
     companion object {

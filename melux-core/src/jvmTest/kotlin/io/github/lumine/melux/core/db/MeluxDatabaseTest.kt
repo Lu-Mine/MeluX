@@ -47,9 +47,15 @@ class MeluxDatabaseTest {
             )
             assertEquals(listOf("Second"), rows.page(playlistKey, offset = 1, limit = 1).map { it.title })
 
-            rows.replacePage(playlistKey, offset = 1, rows = listOf(PlaylistTrackEntity(playlistKey, 1, TrackKeys.of("netease", "1"), 2)))
+            rows.replacePage(
+                playlistKey,
+                offset = 1,
+                rows = listOf(PlaylistTrackEntity(playlistKey, 1, TrackKeys.of("netease", "1"), 2)),
+                endReached = true,
+            )
+            assertEquals(2, rows.count(playlistKey))
             assertEquals(
-                listOf("First", "First", "First"),
+                listOf("First", "First"),
                 rows.page(playlistKey, offset = 0, limit = 10).map { it.title },
             )
             assertEquals(listOf("First", "Second"), tracks.byKeys(listOf(TrackKeys.of("netease", "1"), TrackKeys.of("netease", "2"))).map { it.title }.sorted())

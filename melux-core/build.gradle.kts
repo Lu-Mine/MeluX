@@ -1,7 +1,9 @@
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
+    alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.ksp)
     alias(libs.plugins.room)
+    alias(libs.plugins.jetbrains.compose)
 }
 
 kotlin {
@@ -9,6 +11,8 @@ kotlin {
 
     sourceSets {
         commonMain.dependencies {
+            api(libs.compose.runtime)
+            api(libs.compose.resources)
             api(libs.androidx.room.runtime)
             api(libs.androidx.sqlite.bundled)
             api(libs.androidx.datastore.preferences.core)

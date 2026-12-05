@@ -59,11 +59,20 @@ interface PlaylistTrackDao {
 
     /** Replaces one playlist page while keeping the cached order of the other positions. */
     @Transaction
-    suspend fun replacePage(playlistKey: String, offset: Int, rows: List<PlaylistTrackEntity>) {
+    suspend fun replacePage(
+        playlistKey: String,
+        offset: Int,
+        rows: List<PlaylistTrackEntity>,
+        endReached: Boolean = false,
+    ) {
         clearRange(playlistKey, offset, offset + rows.size)
+        if (endReached) clearFrom(playlistKey, offset + rows.size)
         insert(rows)
     }
 
     @Query("DELETE FROM playlist_tracks WHERE playlistKey = :playlistKey AND position >= :from AND position < :to")
     suspend fun clearRange(playlistKey: String, from: Int, to: Int)
+
+    @Query("DELETE FROM playlist_tracks WHERE playlistKey = :playlistKey AND position >= :from")
+    suspend fun clearFrom(playlistKey: String, from: Int)
 }

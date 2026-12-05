@@ -16,7 +16,10 @@ val coreModule = module {
     single { get<MeluxDatabase>().playlistTrackDao() }
     single<DataStore<Preferences>> {
         MeluxPaths.ensureDirectories()
-        PreferenceDataStoreFactory.create(produceFile = { MeluxPaths.preferences.toFile() })
+        PreferenceDataStoreFactory.create(
+            corruptionHandler = AppPreferences.corruptionHandler,
+            produceFile = { MeluxPaths.preferences.toFile() },
+        )
     }
     single { AppPreferences(get()) }
 }

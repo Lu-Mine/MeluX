@@ -1,11 +1,13 @@
 package io.github.lumine.melux.source.script
 
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,34 +36,34 @@ class SourceManager(
 
     fun provider(providerId: String): ScriptMusicProvider? = providers.value.firstOrNull { it.id == providerId }
 
-    fun reload() {
-        providers.value = store.installed().map(::create)
+    fun reload() = synchronized(store) {
+        providers.value = store.installed().mapNotNull { installed ->
+            try {
+                create(installed)
+            } catch (_: IOException) {
+                null // The entry can disappear or become unreadable between enumeration and opening.
+            }
+        }
     }
 
     suspend fun install(file: File): PluginManifest = mutex.withLock {
-        val installed = store.install(MeisourcePackage.read(file))
-        retire(installed.manifest.id)
-        reload()
-        installed.manifest
+        val pkg = MeisourcePackage.read(file)
+        revise(pkg.manifest.id) { store.install(pkg).manifest }
     }
 
     suspend fun uninstall(packageId: String) = mutex.withLock {
-        store.uninstall(packageId)
-        markBundled(packageId, removed = true)
-        retire(packageId)
-        reload()
+        revise(packageId) {
+            store.uninstall(packageId)
+            markBundled(packageId, removed = true)
+        }
     }
 
     suspend fun setEnabled(packageId: String, enabled: Boolean) = mutex.withLock {
-        store.saveState(packageId, store.state(packageId).copy(enabled = enabled))
-        retire(packageId)
-        reload()
+        revise(packageId) { store.saveState(packageId, store.state(packageId).copy(enabled = enabled)) }
     }
 
     suspend fun updateConfig(packageId: String, config: Map<String, String>) = mutex.withLock {
-        store.saveState(packageId, store.state(packageId).copy(config = config))
-        retire(packageId)
-        reload()
+        revise(packageId) { store.saveState(packageId, store.state(packageId).copy(config = config)) }
     }
 
     /** Installs a shipped package once; a later explicit removal is never undone. */
@@ -72,9 +74,9 @@ class SourceManager(
         val digest = MessageDigest.getInstance("SHA-256").digest(bundled.bytes).joinToString("") { "%02x".format(it) }
         if (digest != bundled.sha256) return@withLock
         if (store.installed().none { it.manifest.id == bundled.packageId }) {
-            store.install(MeisourcePackage.read(bundled.bytes))
-            retire(bundled.packageId)
-            reload()
+            val pkg = MeisourcePackage.read(bundled.bytes)
+            if (pkg.manifest.id != bundled.packageId) return@withLock
+            revise(bundled.packageId) { store.install(pkg) }
         }
         markBundled(bundled.packageId, removed = false)
     }
@@ -91,14 +93,24 @@ class SourceManager(
                 nativeSdks = installed.manifest.permissions.nativeSdks,
             ),
             state = { store.state(packageId) },
-            saveState = { store.saveState(packageId, it) },
+            saveState = { state ->
+                synchronized(store) {
+                    if (generations.getOrDefault(packageId, 0L) != generation) throw CancellationException("Source revision changed")
+                    store.saveState(packageId, state)
+                }
+            },
             isCurrent = { generations.getOrDefault(packageId, 0L) == generation },
             artworkDirectory = artworkRoot.resolve(packageId).toFile(),
         )
     }
 
-    private fun retire(packageId: String) {
+    private inline fun <T> revise(packageId: String, change: () -> T): T = synchronized(store) {
         generations.merge(packageId, 1L, Long::plus)
+        try {
+            change()
+        } finally {
+            reload()
+        }
     }
 
     private fun bundledMarker(): Path = store.root.resolve(".bundled")

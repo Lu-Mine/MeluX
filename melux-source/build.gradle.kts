@@ -4,8 +4,8 @@ plugins {
 
 dependencies {
     api(project(":melux-core"))
-    implementation(libs.gson)
-    implementation(libs.okhttp)
+    api(libs.gson)
+    api(libs.okhttp)
     implementation(libs.quickjs.kt)
     implementation(libs.zstd.jni)
     implementation(libs.kotlinx.coroutines.core)

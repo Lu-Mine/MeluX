@@ -215,7 +215,11 @@ internal class ScriptContentParser(
             }
             "route" -> {
                 val route = text(raw, "route", 200).also { if (it !in featureRoutes) invalid() }
-                SourceFeedTarget.Route(route, parameters(raw))
+                val fields = parameters(raw)
+                if (fields.size() > 10) invalid()
+                SourceFeedTarget.Route(route, fields.entrySet().associate { (key, entry) ->
+                    key to string(entry, 2048, allowEmpty = true)
+                })
             }
             "radio" -> {
                 if ("personalRadio" !in features["discovery"].orEmpty()) invalid()
@@ -229,7 +233,12 @@ internal class ScriptContentParser(
                 val feature = text(raw, "feature", 80)
                 val action = text(raw, "action", 80)
                 if (action !in features[feature].orEmpty()) invalid()
-                SourceFeedTarget.Queue(feature, action, parameters(raw))
+                // The desktop queue model currently carries string parameters. Structured
+                // playback plans can still appear on otherwise browsable feed cards.
+                val fields = parameters(raw).entrySet().filter { (_, entry) ->
+                    entry.isJsonPrimitive && entry.asJsonPrimitive.isString
+                }.associate { (key, entry) -> key to string(entry, 2048, allowEmpty = true) }
+                SourceFeedTarget.Queue(feature, action, fields)
             }
             else -> invalid()
         }
@@ -251,12 +260,11 @@ internal class ScriptContentParser(
         )
     }
 
-    private fun parameters(value: JsonObject): Map<String, String> {
-        val raw = value.get("parameters")?.takeUnless { it.isJsonNull } ?: return emptyMap()
+    private fun parameters(value: JsonObject): JsonObject {
+        val raw = value.get("parameters")?.takeUnless { it.isJsonNull } ?: return JsonObject()
         if (!raw.isJsonObject || raw.toString().length > 32_768 || raw.asJsonObject.has("\$continuation")) invalid()
-        return raw.asJsonObject.entrySet().associate { (key, entry) ->
-            if (!PARAMETER_KEY.matches(key) || key == "providerId") invalid()
-            key to string(entry, 2048, allowEmpty = true)
+        return raw.asJsonObject.also { fields ->
+            if (fields.keySet().any { !PARAMETER_KEY.matches(it) || it == "providerId" }) invalid()
         }
     }
 

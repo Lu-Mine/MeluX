@@ -66,5 +66,8 @@ object TrackKeys {
 }
 
 object PlaylistKeys {
-    fun of(providerId: String, playlistId: String): String = ContentRefKey.encode(providerId, playlistId)
+    fun of(providerId: String, playlistId: String, accountScope: String? = null): String {
+        val contentKey = ContentRefKey.encode(providerId, playlistId)
+        return if (accountScope == null) contentKey else "$contentKey:${ContentRefKey.encode(providerId, accountScope)}"
+    }
 }
