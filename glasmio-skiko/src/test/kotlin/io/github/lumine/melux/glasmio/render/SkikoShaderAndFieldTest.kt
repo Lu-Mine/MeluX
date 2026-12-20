@@ -7,6 +7,13 @@ package io.github.lumine.melux.glasmio.render
 
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import io.github.lumine.melux.glasmio.core.ContinuousRoundedRectangle
+import io.github.lumine.melux.glasmio.core.supercircleCornerSdf
 import org.jetbrains.skia.Color
 import org.jetbrains.skia.Paint
 import org.jetbrains.skia.Rect as SkiaRect
@@ -91,10 +98,10 @@ class SkikoShaderAndFieldTest {
         val baseImg = baseSurface.makeImageSnapshot()
 
         val cache = SkikoRuntimeShaderCacheImpl()
-        val mipInputs = buildSkiko13TapMipInputs(cache)
+        val mipInputs = buildSkiko13TapMipInputs(cache, androidx.compose.ui.unit.IntSize(w, h))
         val glassShader = SkikoRuntimeShader(NativeAtlasLiquidGlassShader)
         glassShader.setFloatUniform("nativeAtlasBaseSize", w.toFloat(), h.toFloat())
-        glassShader.setFloatUniform("nativeAtlasLastLevel", 4f)
+        glassShader.setFloatUniform("nativeAtlasLastLevel", 5f)
         glassShader.setFloatUniform("size", 120f, 120f)
         glassShader.setFloatUniform("cornerRadii", floatArrayOf(24f, 24f, 24f, 24f))
         glassShader.setFloatUniform("captureOrigin", 40f, 40f)
@@ -109,6 +116,16 @@ class SkikoShaderAndFieldTest {
         glassShader.setFloatUniform("faceCurve", lightFace.saturation, lightFace.black, lightFace.white, lightFace.luminanceRollOff)
         glassShader.setColorUniform("faceFill", lightFace.faceFill)
         glassShader.setColorUniform("surfaceTint", androidx.compose.ui.graphics.Color.Transparent)
+        glassShader.setFloatUniform("hasProminentTint", 0f)
+        glassShader.setFloatUniform("tintRow0", 1f, 0f, 0f, 0f)
+        glassShader.setFloatUniform("tintRow1", 0f, 1f, 0f, 0f)
+        glassShader.setFloatUniform("tintRow2", 0f, 0f, 1f, 0f)
+        glassShader.setFloatUniform("clearFraction", 0f)
+        glassShader.setFloatUniform("edgeAlpha", 1f)
+        glassShader.setFloatUniform("keyThreshold", navigationGlassKeyThreshold(isDark = false, clearFraction = 0f))
+        glassShader.setFloatUniform("topHighlight", 1f, 0f)
+        glassShader.setFloatUniform("shadowParams", 0f, 0f, 8f, 0.30f)
+        NativeVibrantColorMatrix.RegularHighlight.configure(glassShader)
 
         val filter = skikoMultiInputRuntimeShaderFilter(glassShader, NativeMipChildNames, mipInputs)
 
@@ -130,5 +147,27 @@ class SkikoShaderAndFieldTest {
         val outG = (nearBoundaryPx ushr 8) and 0xFF
         val outB = nearBoundaryPx and 0xFF
         assertTrue(outR > 160 && outG > 110 && outB > 130, "13-tap Mip DAG should frost & blend red+blue with Light face lift, got RGB=($outR,$outG,$outB)")
+    }
+
+    @Test
+    fun continuousRoundedRectangleOutlineMatchesSupercircleSdf() {
+        val density = Density(2f)
+        val cases = listOf(
+            Triple(Size(220f, 80f), 20.dp, "pill-like button"),
+            Triple(Size(400f, 220f), 24.dp, "regular large card"),
+            Triple(Size(300f, 640f), 26.dp, "sidebar panel"),
+        )
+        for ((size, radiusDp, label) in cases) {
+            val shape = ContinuousRoundedRectangle(radiusDp)
+            val outline = shape.createOutline(size, LayoutDirection.Ltr, density)
+            assertTrue(outline is Outline.Generic, "$label should produce generic continuous path")
+            val bounds = outline.path.getBounds()
+            assertTrue(kotlin.math.abs(bounds.left) < 0.2f && kotlin.math.abs(bounds.top) < 0.2f, "$label bounds origin mismatch: $bounds")
+            assertTrue(kotlin.math.abs(bounds.right - size.width) < 0.2f && kotlin.math.abs(bounds.bottom - size.height) < 0.2f, "$label bounds size mismatch: $bounds")
+            val rPx = with(density) { radiusDp.toPx() }.coerceAtMost(size.minDimension * 0.5f).toDouble()
+            // Exact center of box must be deeply inside SDF, corner tip (w/2, h/2) strictly outside
+            assertTrue(supercircleCornerSdf(0.0, 0.0, size.width * 0.5, size.height * 0.5, rPx) < -10.0)
+            assertTrue(supercircleCornerSdf(size.width * 0.5, size.height * 0.5, size.width * 0.5, size.height * 0.5, rPx) > 1.0)
+        }
     }
 }

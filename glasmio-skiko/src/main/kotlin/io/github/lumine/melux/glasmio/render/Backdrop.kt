@@ -4,8 +4,8 @@
  * Copyright 2026 MeluX contributors
  * SPDX-License-Identifier: Apache-2.0
  *
- * Skiko Desktop LayerBackdrop & Liquid Glass draw modifier with Day-1 static-frame blur caching
- * and single-window live Skia DirectContext backdrop sharing.
+ * Skiko Desktop LayerBackdrop & Liquid Glass draw modifier with Day-1 static-frame blur caching,
+ * single-window live Skia DirectContext backdrop sharing, and unified upstream NativeGlassCompletion.
  */
 
 package io.github.lumine.melux.glasmio.render
@@ -29,6 +29,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.isSpecified
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
@@ -38,7 +39,9 @@ import androidx.compose.ui.platform.LocalGraphicsContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.isSpecified
 import io.github.lumine.melux.glasmio.governance.LocalDesktopRenderGovernance
+import kotlin.math.PI
 import kotlin.math.ceil
 
 /**
@@ -104,8 +107,9 @@ fun rememberLayerBackdrop(
  * Captures the decorated subtree into [backdrop] so downstream glass surfaces and
  * single-window overlays can refract and blur it in real time.
  *
- * Supports optional [staticCaptureKey]: when [staticCaptureKey] is provided and unchanged while
- * static-frame caching is enabled, the backing capture skips redundant display-list re-recording.
+ * When [contentRevision] returns a non-negative value and static-frame caching is enabled,
+ * unchanged revisions reuse the previously recorded display list and keep [LayerBackdrop.sourceGeneration]
+ * stable so downstream glass surfaces hit their static-frame cache.
  */
 fun Modifier.layerBackdrop(
     backdrop: LayerBackdrop,
@@ -145,32 +149,42 @@ private class LayerBackdropCaptureState {
     var lastRevision: Long = Long.MIN_VALUE
 }
 
+/**
+ * Liquid Glass surface style.
+ *
+ * Geometric & shadow parameters default to [Dp.Unspecified] so they automatically adapt via
+ * upstream Glasmio's [navigationGlassGeometryProfile] and [navigationNativeShadowProfile]
+ * (measured across 50 / 150 / 200 pt specimens). Explicit values override the adaptive defaults.
+ */
 @Immutable
 data class LiquidGlassStyle(
-    val blurRadius: Dp = 12.dp,
-    val refractionHeight: Dp = 20.dp,
-    val refractionAmount: Dp = 14.dp,
-    val outerRefractionHeight: Dp = 9.dp,
-    val outerRefractionAmount: Dp = 7.dp,
-    val vibrancySaturation: Float = 1.28f,
-    val tint: Color = Color.White.copy(alpha = 0.14f),
+    val blurRadius: Dp = Dp.Unspecified,
+    val refractionHeight: Dp = Dp.Unspecified,
+    val refractionAmount: Dp = Dp.Unspecified,
+    val outerRefractionHeight: Dp = Dp.Unspecified,
+    val outerRefractionAmount: Dp = Dp.Unspecified,
+    val vibrancySaturation: Float = 0f,
+    val tint: Color = Color.Transparent,
+    val prominentTint: Color? = null,
     val highlightColor: Color = Color.White,
-    val highlightAngleDegrees: Float = 38f,
-    val highlightAlpha: Float = 0.80f,
+    val highlightAngleDegrees: Float = 0f,
+    val highlightAlpha: Float = 1.0f,
     val innerShadowAlpha: Float = 1.0f,
-    val dropShadowRadius: Dp = 18.dp,
+    val dropShadowRadius: Dp = Dp.Unspecified,
     val dropShadowOffsetY: Dp = 8.dp,
-    val dropShadowColor: Color = Color.Black.copy(alpha = 0.24f),
+    val dropShadowColor: Color = Color.Unspecified,
     val clearMaterial: Boolean = false,
     val chromaticAberration: Boolean = false,
+    val material: NavigationGlassMaterial = NavigationGlassMaterial.Adaptive,
 )
 
 /**
  * Renders a full Glasmio Liquid Glass surface backed by [backdrop]:
- * 1. Exterior GraphicsLayer drop shadow (replaces Android RenderNode)
- * 2. 13-tap Mip Pyramid + CASDF optical refraction + vibrancy + tint (with static-frame cache)
- * 3. CASDF directional key/fill specular highlight & Gaussian ring inner shadow
- * 4. Clipped foreground content
+ * - Unified 6-level 13-tap Compute13Tap Mip Pyramid + CASDF optical refraction (`normalMix = 0`)
+ * - QuartzCore AIR Native Face Curve + Prominent Tint Color Matrix
+ * - Exterior 0.533pt `stroke_mode` optical rim + Gaussian inner ring + analytical drop shadow
+ * - `NativeVibrantColorMatrix` specular key/fill highlight colorized by the refracted backdrop
+ * - Day-1 static-frame caching keyed on [LayerBackdrop.sourceGeneration]
  */
 fun Modifier.liquidGlassBackdrop(
     backdrop: LayerBackdrop,
@@ -196,27 +210,54 @@ fun Modifier.liquidGlassBackdrop(
                 return@drawWithContent
             }
             val cfg = governance.config
-            val blurPx = style.blurRadius.toPx()
-            val outerAmtPx = style.outerRefractionAmount.toPx()
-            val padPx = mipCapturePadding(blurPx, outerAmtPx)
+            val extentDp = size.minDimension / density
+            val profile = navigationGlassGeometryProfile(extentDp, clear = style.clearMaterial)
+            val shadowProfile = navigationNativeShadowProfile(
+                minimumDimensionDp = extentDp,
+                clear = style.clearMaterial,
+                material = style.material,
+            )
+
+            val effectiveBlurDp = if (style.blurRadius.isSpecified) style.blurRadius.value else profile.blurRadiusDp
+            val effectiveInnerHeightDp = if (style.refractionHeight.isSpecified) style.refractionHeight.value else profile.innerHeightDp
+            val effectiveInnerAmountDp = if (style.refractionAmount.isSpecified) style.refractionAmount.value else profile.innerAmountDp
+            val effectiveOuterHeightDp = if (style.outerRefractionHeight.isSpecified) style.outerRefractionHeight.value else profile.outerHeightDp
+            val effectiveOuterAmountDp = if (style.outerRefractionAmount.isSpecified) style.outerRefractionAmount.value else profile.outerAmountDp
+
+            val shadowDisabled = style.dropShadowColor.isSpecified && style.dropShadowColor.alpha <= 0.001f
+            val effectiveShadowRadiusDp = when {
+                shadowDisabled -> 0f
+                style.dropShadowRadius.isSpecified -> style.dropShadowRadius.value
+                else -> shadowProfile.radiusDp
+            }
+            val effectiveShadowOpacity = when {
+                shadowDisabled -> 0f
+                style.dropShadowColor.isSpecified -> (style.dropShadowColor.alpha / 0.30f).coerceIn(0f, 1f)
+                else -> shadowProfile.opacity
+            }
+
+            val blurPx = effectiveBlurDp * density
+            val outerAmtPx = effectiveOuterAmountDp * density
+            val shadowSupportPx = navigationShadowSupportPx(effectiveShadowRadiusDp, density)
+            val padPx = mipCapturePadding(blurPx, outerAmtPx, shadowSupportPx)
             val coords = cache.coordinates
             val posInRoot = coords?.takeIf { it.isAttached }?.localToRoot(Offset.Zero) ?: Offset.Zero
 
-            // 1. Exterior drop shadow outside clip
-            if (style.dropShadowColor.alpha > 0.001f && style.dropShadowRadius > 0.dp) {
-                cache.dropShadow.drawDropShadow(
-                    scope = this,
-                    shape = shape,
-                    radius = style.dropShadowRadius,
-                    offsetY = style.dropShadowOffsetY,
-                    color = style.dropShadowColor,
-                )
-            }
-
-            // 2. Backdrop 13-tap Mip Pyramid + CASDF refraction (with static-frame cache check)
             val useMip = cfg.mip13TapEnabled
             val useRefraction = cfg.refractionEnabled
             val useChromatic = style.chromaticAberration || cfg.chromaticAberrationEnabled
+            val useHighlight = cfg.specularHighlightEnabled
+
+            if (!useMip && effectiveShadowRadiusDp > 0f && effectiveShadowOpacity > 0.001f) {
+                cache.dropShadow.drawDropShadow(
+                    scope = this,
+                    shape = shape,
+                    radius = effectiveShadowRadiusDp.dp,
+                    offsetY = style.dropShadowOffsetY,
+                    color = Color.Black.copy(alpha = (effectiveShadowOpacity * 0.30f).coerceIn(0f, 1f)),
+                )
+            }
+
             val signature = LiquidGlassCacheKey(
                 sourceGeneration = backdrop.sourceGeneration,
                 size = size,
@@ -228,6 +269,7 @@ fun Modifier.liquidGlassBackdrop(
                 useMip = useMip,
                 useRefraction = useRefraction,
                 useChromatic = useChromatic,
+                useHighlight = useHighlight,
                 shape = shape,
             )
 
@@ -253,14 +295,24 @@ fun Modifier.liquidGlassBackdrop(
                         blurRadiusPx = blurPx,
                         isDark = isDark,
                         refractionEnabled = useRefraction,
-                        refractionHeightDp = style.refractionHeight.value,
-                        refractionAmountDp = style.refractionAmount.value,
-                        outerRefractionHeightDp = style.outerRefractionHeight.value,
-                        outerRefractionAmountDp = style.outerRefractionAmount.value,
+                        refractionHeightDp = effectiveInnerHeightDp,
+                        refractionAmountDp = effectiveInnerAmountDp,
+                        outerRefractionHeightDp = effectiveOuterHeightDp,
+                        outerRefractionAmountDp = effectiveOuterAmountDp,
+                        mainBlurDistance0 = profile.mainBlurDistance0,
+                        mainBlurAlpha0 = profile.mainBlurAlpha0,
+                        mainBlurAlpha1 = profile.mainBlurAlpha1,
                         chromaticAberration = useChromatic,
                         vibrancySaturation = style.vibrancySaturation,
                         tint = style.tint,
+                        prominentTint = style.prominentTint,
                         clearMaterial = style.clearMaterial,
+                        highlightAlpha = if (useHighlight) style.highlightAlpha else 0f,
+                        highlightAngleRad = style.highlightAngleDegrees * (PI / 180.0).toFloat(),
+                        edgeAlpha = style.innerShadowAlpha,
+                        shadowRadiusPx = effectiveShadowRadiusDp * density,
+                        shadowOpacity = effectiveShadowOpacity,
+                        shadowOffsetYPx = style.dropShadowOffsetY.toPx(),
                     ) {
                         backdrop.drawIntoConsumer(this, coords, padPx)
                     }
@@ -272,10 +324,10 @@ fun Modifier.liquidGlassBackdrop(
                         paddingPx = padPx,
                         blurRadiusPx = blurPx,
                         refractionEnabled = useRefraction,
-                        refractionHeightDp = style.refractionHeight.value,
-                        refractionAmountDp = style.refractionAmount.value,
+                        refractionHeightDp = effectiveInnerHeightDp,
+                        refractionAmountDp = effectiveInnerAmountDp,
                         chromaticAberration = useChromatic,
-                        tint = style.tint,
+                        tint = style.prominentTint?.copy(alpha = 0.72f) ?: style.tint,
                     ) {
                         backdrop.drawIntoConsumer(this, coords, padPx)
                     }
@@ -288,34 +340,39 @@ fun Modifier.liquidGlassBackdrop(
                 layer
             }
 
-            // Clip glass face to continuous squircle path
-            updateClipPath(cache.clipPath, shape, this)
-            clipPath(cache.clipPath) {
+            if (useMip) {
+                // Unified NativeGlassCompletion already applies analytical AA coverage,
+                // exterior 0.533pt optical rim, Gaussian shadow, and NativeVibrantColorMatrix highlight.
                 translate(-cache.cachedPadPx, -cache.cachedPadPx) {
                     drawLayer(renderedLayer)
                 }
+            } else {
+                updateClipPath(cache.clipPath, shape, this)
+                clipPath(cache.clipPath) {
+                    translate(-cache.cachedPadPx, -cache.cachedPadPx) {
+                        drawLayer(renderedLayer)
+                    }
+                }
+                if (style.innerShadowAlpha > 0.001f) {
+                    cache.highlight.drawInnerShadow(
+                        scope = this,
+                        shape = shape,
+                        alpha = style.innerShadowAlpha,
+                    )
+                }
+                if (useHighlight && style.highlightAlpha > 0.001f) {
+                    cache.highlight.drawHighlight(
+                        scope = this,
+                        shape = shape,
+                        color = style.highlightColor,
+                        angleDegrees = style.highlightAngleDegrees,
+                        alpha = style.highlightAlpha,
+                        clear = style.clearMaterial,
+                    )
+                }
             }
 
-            // 3. Gaussian ring inner shadow + CASDF directional specular highlight
-            if (style.innerShadowAlpha > 0.001f) {
-                cache.highlight.drawInnerShadow(
-                    scope = this,
-                    shape = shape,
-                    alpha = style.innerShadowAlpha,
-                )
-            }
-            if (cfg.specularHighlightEnabled && style.highlightAlpha > 0.001f) {
-                cache.highlight.drawHighlight(
-                    scope = this,
-                    shape = shape,
-                    color = style.highlightColor,
-                    angleDegrees = style.highlightAngleDegrees,
-                    alpha = style.highlightAlpha,
-                    clear = style.clearMaterial,
-                )
-            }
-
-            // 4. Foreground content
+            // Foreground content
             drawContent()
         }
 }
@@ -331,6 +388,7 @@ private data class LiquidGlassCacheKey(
     val useMip: Boolean,
     val useRefraction: Boolean,
     val useChromatic: Boolean,
+    val useHighlight: Boolean,
     val shape: Shape,
 )
 

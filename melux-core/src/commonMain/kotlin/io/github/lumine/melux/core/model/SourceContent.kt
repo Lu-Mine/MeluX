@@ -1,7 +1,20 @@
 package io.github.lumine.melux.core.model
 
 enum class SourceCapability {
-    SEARCH, TRACK, ALBUM, ARTIST, PLAYLIST, ACCOUNT, LIBRARY, FEED, LIKE, COLLECTIONS, FEATURES,
+    SEARCH,
+    TRACK,
+    PLAYBACK_RESOLVE,
+    PLAYBACK_QUALITIES,
+    LYRICS_GET,
+    ALBUM,
+    ARTIST,
+    PLAYLIST,
+    ACCOUNT,
+    LIBRARY,
+    FEED,
+    LIKE,
+    COLLECTIONS,
+    FEATURES,
 }
 
 enum class SourceStatus { READY, DISABLED, NEEDS_CONFIGURATION, INCOMPATIBLE, FAILED }

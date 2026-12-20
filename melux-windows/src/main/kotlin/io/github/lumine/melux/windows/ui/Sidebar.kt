@@ -1,296 +1,160 @@
+/*
+ * Copyright 2026 MeluX contributors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Docked UIKit sidebar: toolbar, inline search field, primary destinations, and the collapsible
+ * library section. Symbols keep the accent colour in every state, like upstream Glasmio.
+ */
+
 package io.github.lumine.melux.windows.ui
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.Icon
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.boundsInRoot
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.lumine.melux.core.model.SourceAccount
-import io.github.lumine.melux.windows.data.AccountLookup
-import io.github.lumine.melux.glasmio.components.LiquidGlassSidebar
-import io.github.lumine.melux.glasmio.core.ContinuousRoundedRectangle
+import io.github.lumine.melux.glasmio.components.GlasmioIconButton
+import io.github.lumine.melux.glasmio.components.GlasmioSidebar
+import io.github.lumine.melux.glasmio.components.GlasmioSidebarRow
+import io.github.lumine.melux.glasmio.components.GlasmioSidebarSearchField
+import io.github.lumine.melux.glasmio.components.GlasmioSidebarSectionHeader
+import io.github.lumine.melux.glasmio.components.GlasmioSidebarToggleIcon
+import io.github.lumine.melux.glasmio.components.GlasmioSidebarToolbar
 import io.github.lumine.melux.glasmio.core.GlasmioTheme
+import io.github.lumine.melux.glasmio.core.IosTypography
 import io.github.lumine.melux.glasmio.core.MeluXIconResolver
-import io.github.lumine.melux.glasmio.overlay.LiquidMenuItem
-import io.github.lumine.melux.glasmio.overlay.LocalGlasmioOverlayController
 import io.github.lumine.melux.glasmio.render.LayerBackdrop
-import io.github.lumine.melux.source.script.ScriptMusicProvider
+import io.github.lumine.melux.windows.data.AccountLookup
 import io.github.lumine.melux.windows.nav.Destination
-import io.github.lumine.melux.windows.nav.Navigator
-import io.github.lumine.melux.windows.ui.components.IconAction
+import io.github.lumine.melux.windows.nav.LibraryCategory
 
-private data class NavItem(val destination: Destination, val label: String, val icon: ImageVector)
+private data class PrimaryItem(val destination: Destination, val label: String, val symbol: String)
 
-private val navItems = listOf(
-    NavItem(Destination.Home, "首页", WindowsIcons.home),
-    NavItem(Destination.Search, "搜索", WindowsIcons.search),
-    NavItem(Destination.Playlists, "歌单", MeluXIconResolver.resolve("rectangle.stack")),
-    NavItem(Destination.Settings, "设置", MeluXIconResolver.resolve("slider.horizontal.3")),
+private val primaryItems = listOf(
+    PrimaryItem(Destination.Home, "首页", "house"),
+    PrimaryItem(Destination.Discover, "浏览", "safari"),
+    PrimaryItem(Destination.Library(), "资料库", "music.note.list"),
+    PrimaryItem(Destination.Settings, "设置", "gearshape"),
 )
 
+/**
+ * The docked sidebar. It occupies a real column of the window (never floating) so the page's own
+ * backdrop can extend underneath it and feed the mirrored extension blur.
+ */
 @Composable
 fun Sidebar(
     backdrop: LayerBackdrop,
-    collapsed: Boolean,
     current: Destination,
-    navigator: Navigator,
-    installed: List<ScriptMusicProvider>,
-    activeSource: ScriptMusicProvider?,
+    installedSources: Int,
     account: SourceAccount?,
     accountLookup: AccountLookup,
-    loginSupported: Boolean,
     onToggleCollapse: () -> Unit,
-    onSelectSource: (String) -> Unit,
-    onOpenLogin: () -> Unit,
+    onNavigate: (Destination) -> Unit,
+    onSearch: (String) -> Unit,
+    onOpenAccount: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = GlasmioTheme.colors
-    val overlay = LocalGlasmioOverlayController.current
-    var switcherBounds by remember { mutableStateOf<Rect?>(null) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var libraryExpanded by rememberSaveable { mutableStateOf(true) }
 
-    LiquidGlassSidebar(backdrop = backdrop, modifier = modifier) {
-        Row(
-            modifier = Modifier.fillMaxWidth().height(36.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = if (collapsed) Arrangement.Center else Arrangement.SpaceBetween,
-        ) {
-            if (!collapsed) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.padding(start = 6.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(26.dp)
-                            .clip(ContinuousRoundedRectangle(8.dp))
-                            .background(colors.accent),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = MeluXIconResolver.resolve("music.note"),
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(14.dp),
-                        )
-                    }
-                    Text("MeluX", style = GlasmioTheme.typography.titleMedium, color = colors.content)
+    GlasmioSidebar(backdrop = backdrop, modifier = modifier.fillMaxSize()) {
+        GlasmioSidebarToolbar(
+            leading = {
+                Text(
+                    text = "MeluX",
+                    style = IosTypography.headline,
+                    color = colors.content,
+                    modifier = Modifier.padding(horizontal = 8.dp),
+                )
+            },
+            trailing = {
+                GlasmioIconButton(backdrop = backdrop, onClick = onToggleCollapse, size = 36.dp) {
+                    GlasmioSidebarToggleIcon(tint = colors.content, modifier = Modifier.size(20.dp))
+                }
+            },
+        )
+
+        GlasmioSidebarSearchField(
+            query = query,
+            onQueryChange = { value ->
+                query = value
+                if (value.isNotBlank()) onSearch(value)
+            },
+            onSearch = { if (query.isNotBlank()) onSearch(query) },
+            placeholder = "搜索歌曲、专辑或歌单",
+            onFocus = { onSearch(query) },
+        )
+
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+            primaryItems.forEach { item ->
+                val selected = when {
+                    item.destination is Destination.Library ->
+                        current is Destination.Library || current is Destination.Playlist
+                    else -> current == item.destination
+                }
+                GlasmioSidebarRow(
+                    title = item.label,
+                    symbolName = item.symbol,
+                    selected = selected,
+                    onClick = { onNavigate(item.destination) },
+                )
+            }
+
+            GlasmioSidebarSectionHeader(
+                title = "资料库",
+                expanded = libraryExpanded,
+                onExpandedChange = { libraryExpanded = it },
+            )
+            if (libraryExpanded) {
+                LibraryCategory.entries.forEach { category ->
+                    val selected = (current as? Destination.Library)?.category == category
+                    GlasmioSidebarRow(
+                        title = category.label,
+                        symbolName = category.symbol,
+                        selected = selected,
+                        onClick = { onNavigate(Destination.Library(category)) },
+                    )
                 }
             }
-            IconAction(
-                icon = MeluXIconResolver.resolve("sidebar.left"),
-                contentDescription = if (collapsed) "展开侧边栏" else "收起侧边栏",
-                onClick = onToggleCollapse,
-                tint = colors.secondaryContent,
-            )
+
+            Spacer(Modifier.height(10.dp))
         }
 
-        Spacer(Modifier.height(14.dp))
-
-        navItems.forEach { item ->
-            NavRow(
-                label = item.label,
-                icon = item.icon,
-                selected = item.destination == current,
-                collapsed = collapsed,
-                onClick = { navigator.root(item.destination) },
-            )
-            Spacer(Modifier.height(2.dp))
-        }
-
-        Spacer(Modifier.weight(1f))
-
-        if (installed.size > 1) {
-            SourceSwitcher(
-                collapsed = collapsed,
-                active = activeSource,
-                onBounds = { switcherBounds = it },
-                onClick = {
-                    val anchor = switcherBounds ?: return@SourceSwitcher
-                    overlay.showLiquidDropdown(
-                        anchorBoundsInRoot = anchor,
-                        items = installed.map { provider ->
-                            LiquidMenuItem(
-                                title = provider.displayName,
-                                subtitle = provider.version,
-                                selected = provider.id == activeSource?.id,
-                                onClick = { onSelectSource(provider.id) },
-                            )
-                        },
-                    )
-                },
-            )
-            Spacer(Modifier.height(6.dp))
-        }
-
-        if (loginSupported) {
-            AccountRow(
-                collapsed = collapsed,
-                account = account,
-                lookup = accountLookup,
-                onClick = onOpenLogin,
-            )
-        }
-    }
-}
-
-@Composable
-private fun NavRow(
-    label: String,
-    icon: ImageVector,
-    selected: Boolean,
-    collapsed: Boolean,
-    onClick: () -> Unit,
-) {
-    val colors = GlasmioTheme.colors
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(38.dp)
-            .clip(ContinuousRoundedRectangle(12.dp))
-            .background(if (selected) colors.accent.copy(alpha = 0.22f) else Color.Transparent)
-            .clickable(onClick = onClick)
-            .padding(horizontal = if (collapsed) 0.dp else 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = if (collapsed) Arrangement.Center else Arrangement.spacedBy(10.dp),
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = if (selected) colors.accent else colors.secondaryContent,
-            modifier = Modifier.size(17.dp),
+        GlasmioSidebarRow(
+            title = when (accountLookup) {
+                AccountLookup.Loading -> "正在检查账号"
+                is AccountLookup.Failed -> "账号状态获取失败"
+                is AccountLookup.Loaded -> account?.displayName ?: "登录"
+            },
+            symbolName = "person.crop.circle",
+            onClick = onOpenAccount,
+            modifier = Modifier.padding(top = 4.dp),
         )
-        if (!collapsed) {
+        if (installedSources > 1) {
             Text(
-                text = label,
-                style = GlasmioTheme.typography.bodyMedium,
-                color = if (selected) colors.content else colors.secondaryContent,
-                maxLines = 1,
-            )
-        }
-    }
-}
-
-@Composable
-private fun SourceSwitcher(
-    collapsed: Boolean,
-    active: ScriptMusicProvider?,
-    onBounds: (Rect) -> Unit,
-    onClick: () -> Unit,
-) {
-    val colors = GlasmioTheme.colors
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(38.dp)
-            .clip(ContinuousRoundedRectangle(12.dp))
-            .background(colors.content.copy(alpha = 0.08f))
-            .onGloballyPositioned { if (it.isAttached) onBounds(it.boundsInRoot()) }
-            .clickable(onClick = onClick)
-            .padding(horizontal = if (collapsed) 0.dp else 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = if (collapsed) Arrangement.Center else Arrangement.spacedBy(8.dp),
-    ) {
-        Icon(
-            imageVector = MeluXIconResolver.resolve("waveform"),
-            contentDescription = "切换音源",
-            tint = colors.secondaryContent,
-            modifier = Modifier.size(16.dp),
-        )
-        if (!collapsed) {
-            Text(
-                text = active?.displayName ?: "选择音源",
-                style = GlasmioTheme.typography.bodyMedium,
-                color = colors.content,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Icon(
-                imageVector = MeluXIconResolver.resolve("chevron.down"),
-                contentDescription = null,
-                tint = colors.tertiaryContent,
-                modifier = Modifier.size(13.dp),
-            )
-        }
-    }
-}
-
-@Composable
-private fun AccountRow(
-    collapsed: Boolean,
-    account: SourceAccount?,
-    lookup: AccountLookup,
-    onClick: () -> Unit,
-) {
-    val colors = GlasmioTheme.colors
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(44.dp)
-            .clip(ContinuousRoundedRectangle(12.dp))
-            .clickable(
-                enabled = lookup !is AccountLookup.Loading,
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            )
-            .padding(horizontal = if (collapsed) 0.dp else 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = if (collapsed) Arrangement.Center else Arrangement.spacedBy(10.dp),
-    ) {
-        if (account != null) {
-            ArtworkImage(url = account.avatarUrl, size = 28.dp, corner = 14.dp,
-                modifier = Modifier.semantics { contentDescription = "账号头像：${account.displayName}" })
-        } else {
-            Icon(
-                imageVector = WindowsIcons.person,
-                contentDescription = when (lookup) {
-                    AccountLookup.Loading -> "正在检查账号状态"
-                    is AccountLookup.Failed -> "账号状态获取失败，点击重试"
-                    is AccountLookup.Loaded -> "登录"
-                },
-                tint = colors.secondaryContent,
-                modifier = Modifier.size(18.dp),
-            )
-        }
-        if (!collapsed) {
-            Text(
-                text = account?.displayName ?: when (lookup) {
-                    AccountLookup.Loading -> "正在检查账号"
-                    is AccountLookup.Failed -> "账号状态获取失败 · 点击重试"
-                    is AccountLookup.Loaded -> "登录"
-                },
-                style = GlasmioTheme.typography.bodyMedium,
-                color = colors.content,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                text = "$installedSources 个音源已安装",
+                style = IosTypography.footnote,
+                color = colors.tertiaryContent,
+                modifier = Modifier.padding(start = 12.dp, top = 6.dp, bottom = 8.dp),
             )
         }
     }

@@ -14,6 +14,9 @@ val coreModule = module {
     single { get<MeluxDatabase>().trackDao() }
     single { get<MeluxDatabase>().playlistDao() }
     single { get<MeluxDatabase>().playlistTrackDao() }
+    single { get<MeluxDatabase>().likeDao() }
+    single { get<MeluxDatabase>().playbackHistoryDao() }
+    single { get<MeluxDatabase>().cachedLyricDao() }
     single<DataStore<Preferences>> {
         MeluxPaths.ensureDirectories()
         PreferenceDataStoreFactory.create(

@@ -1,10 +1,12 @@
 package io.github.lumine.melux.source.script
 
+import io.github.lumine.melux.core.model.SourceCapability
 import io.github.lumine.melux.core.model.SourceErrorCode
 import io.github.lumine.melux.core.model.SourceException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class PluginManifestTest {
@@ -55,5 +57,28 @@ class PluginManifestTest {
     fun `unknown capabilities are rejected`() {
         val json = PluginPackageFixtures.apiTwoManifest.replace("\"catalog.track\"", "\"catalog.unknown\"")
         assertFailsWith<SourceException> { PluginManifest.parse(json) }
+    }
+
+    @Test
+    fun `playback and lyrics capabilities map cleanly into source capabilities`() {
+        val apiOne = PluginManifest.parse(
+            PluginPackageFixtures.apiOneManifest.replace(
+                "\"lyrics.get\"",
+                "\"playback.resolve\", \"lyrics.get\"",
+            ),
+        )
+        assertTrue(SourceCapability.PLAYBACK_RESOLVE in apiOne.sourceCapabilities)
+        assertTrue(SourceCapability.LYRICS_GET in apiOne.sourceCapabilities)
+        assertFalse(SourceCapability.PLAYBACK_QUALITIES in apiOne.sourceCapabilities)
+
+        val apiTwo = PluginManifest.parse(
+            PluginPackageFixtures.apiTwoManifest.replace(
+                "\"feature.invoke\"]",
+                "\"feature.invoke\", \"playback.resolve\", \"playback.qualities\", \"lyrics.get\"]",
+            ),
+        )
+        assertTrue(SourceCapability.PLAYBACK_RESOLVE in apiTwo.sourceCapabilities)
+        assertTrue(SourceCapability.PLAYBACK_QUALITIES in apiTwo.sourceCapabilities)
+        assertTrue(SourceCapability.LYRICS_GET in apiTwo.sourceCapabilities)
     }
 }

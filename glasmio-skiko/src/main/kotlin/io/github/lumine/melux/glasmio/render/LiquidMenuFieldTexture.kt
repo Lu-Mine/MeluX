@@ -233,25 +233,13 @@ uniform float4 faceCurve;
 uniform float4 faceFill;
 uniform float4 surfaceTint;
 uniform float highlightAlpha;
-""" + LiquidMorphFieldShader + NativeGlassRefractionFunctions + NativeGlassEdgeFunctions + NativeCasdfHighlightMaskFunctions + """
+uniform float keyThreshold;
+""" + LiquidMorphFieldShader + NativeGlassRefractionFunctions + NativeGlassEdgeFunctions + NativeCasdfHighlightMaskFunctions + NativeGlassStrokeAndTintMaskFunctions + NativeVibrantColorMatrixFunctions + """
 half4 sampleClamped(float2 c) {
     return content.eval(clamp(c, float2(0.5), sampleExtent - float2(0.5)));
 }
 
-half4 main(float2 coord) {
-    float2 localP = coord - captureOrigin;
-    float3 field = liquidFieldGradient(localP);
-    float inside = -field.x;
-    float aa = max(abs(field.y) + abs(field.z), 0.0001);
-    float coverage = inside < -4.0 ? 0.0 : clamp(inside / aa + 0.5, 0.0, 1.0);
-    if (coverage <= 0.002) return half4(0.0);
-
-    float disp = nativeGlassDisplacement(field.x, 1.0 / max(height, 0.001), -amount);
-    float2 refracted = coord + field.yz * disp;
-    half4 base = sampleClamped(refracted);
-    float3 rgb = float3(base.rgb) / max(float(base.a), 0.0001);
-
-    // Upstream QuartzCore Native Face Curve
+float3 morphApplyFace(float3 rgb) {
     float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     if (faceCurve.w > 0.0) {
         float gain = clamp(1.0 - luma * faceCurve.w, 0.0, 1.0);
@@ -260,12 +248,40 @@ half4 main(float2 coord) {
     }
     rgb = (luma * (faceCurve.z - faceCurve.y) + faceCurve.y) + (rgb - float3(luma)) * faceCurve.x;
     rgb = mix(rgb, faceFill.rgb, faceFill.a);
-    rgb = mix(rgb, surfaceTint.rgb, surfaceTint.a);
+    return rgb;
+}
 
-    // CASDF directional key/fill highlight directly on the morphed FP16 union field
-    float spec = nativeCasdfHighlightCoverage(field.x, field.yz, max(1.2 * pointScale, 1.0), 0.66, 0.75) * highlightAlpha;
-    rgb = clamp(rgb + float3(spec * 0.85), 0.0, 1.0);
+half4 main(float2 coord) {
+    float2 localP = coord - captureOrigin;
+    float3 field = liquidFieldGradient(localP);
+    float coverage = nativeGlassShapeCoverage(field, 1.0);
+    float key = coverage < 1.0 ? nativeGlassStrokeKeyFill(field, pointScale, 1.0, keyThreshold) : 0.0;
+    if (coverage <= 0.001 && key <= 0.001) return half4(0.0);
 
-    return half4(rgb * coverage, coverage);
+    float disp = nativeGlassDisplacement(field.x, 1.0 / max(height, 0.001), -amount);
+    float2 refracted = coord + field.yz * disp;
+    half4 base = sampleClamped(refracted);
+    float3 rgb = morphApplyFace(float3(base.rgb) / max(float(base.a), 0.0001));
+    if (surfaceTint.a > 0.0001) {
+        rgb = mix(rgb, surfaceTint.rgb, surfaceTint.a);
+    }
+
+    float surfaceAlpha = coverage;
+    if (key > 0.0001) {
+        rgb *= 1.0 + (-0.3) * key * (3.0 - 2.0 * clamp(rgb, 0.0, 1.0));
+        surfaceAlpha = coverage + (1.0 - coverage) * key;
+    }
+
+    float specMask = (highlightAlpha > 0.0 && -field.x < 8.0 * pointScale + 1.0)
+        ? nativeCasdfHighlightCoverage(field.x, field.yz, pointScale, 0.0, 0.75) * highlightAlpha
+        : 0.0;
+    if (specMask > 0.0001) {
+        float4 actual = float4(clamp(rgb, 0.0, 1.5), 1.0);
+        float4 light = nativeVibrantColorMatrix(float4(0.0, 0.0, 0.0, specMask), actual);
+        rgb = light.rgb + rgb * (1.0 - light.a);
+        surfaceAlpha = light.a + surfaceAlpha * (1.0 - light.a);
+    }
+
+    return half4(clamp(rgb, 0.0, 1.0) * surfaceAlpha, clamp(surfaceAlpha, 0.0, 1.0));
 }
 """

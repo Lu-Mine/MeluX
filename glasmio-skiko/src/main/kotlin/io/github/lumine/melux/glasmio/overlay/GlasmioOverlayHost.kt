@@ -13,6 +13,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -25,6 +26,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -59,9 +63,14 @@ import io.github.lumine.melux.glasmio.components.GlassSurface
 import io.github.lumine.melux.glasmio.components.LiquidMorphSurface
 import io.github.lumine.melux.glasmio.components.defaultLiquidGlassStyle
 import io.github.lumine.melux.glasmio.core.ContinuousRoundedRectangle
+import io.github.lumine.melux.glasmio.core.CapsuleShape
 import io.github.lumine.melux.glasmio.core.GlasmioTheme
+import io.github.lumine.melux.glasmio.core.IosTypography
 import io.github.lumine.melux.glasmio.core.MeluXIconResolver
+import io.github.lumine.melux.glasmio.core.segmentedControlBackground
+import io.github.lumine.melux.glasmio.core.systemGray5
 import io.github.lumine.melux.glasmio.render.LayerBackdrop
+import io.github.lumine.melux.glasmio.render.NavigationGlassMaterial
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -83,7 +92,7 @@ sealed interface GlasmioOverlayRequest {
 
     data class LiquidDropdown(
         val anchorBoundsInRoot: Rect,
-        val width: Dp = 248.dp,
+        val width: Dp = 238.dp,
         val items: List<LiquidMenuItem>,
     ) : GlasmioOverlayRequest
 }
@@ -123,7 +132,7 @@ class GlasmioOverlayController {
 
     fun showLiquidDropdown(
         anchorBoundsInRoot: Rect,
-        width: Dp = 248.dp,
+        width: Dp = 238.dp,
         items: List<LiquidMenuItem>,
     ) {
         activeRequest = GlasmioOverlayRequest.LiquidDropdown(anchorBoundsInRoot, width, items)
@@ -185,9 +194,9 @@ fun GlasmioOverlayHost(
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         // Scrim (lighter for dropdown, deeper for sheet/alert)
         val scrimAlpha = when (current) {
-            is GlasmioOverlayRequest.LiquidDropdown -> 0.14f * clampedP
-            is GlasmioOverlayRequest.Sheet -> 0.34f * clampedP
-            is GlasmioOverlayRequest.Alert -> 0.42f * clampedP
+            is GlasmioOverlayRequest.LiquidDropdown -> 0f
+            is GlasmioOverlayRequest.Sheet -> (if (isDark) 0.40f else 0.18f) * clampedP
+            is GlasmioOverlayRequest.Alert -> (if (isDark) 0.22f else 0.08f) * clampedP
         }
         Box(
             modifier = Modifier
@@ -250,18 +259,15 @@ private fun SheetOverlayBody(
         modifier = Modifier.fillMaxSize().padding(24.dp),
         contentAlignment = Alignment.BottomCenter,
     ) {
-        GlassSurface(
-            backdrop = backdrop,
-            shape = ContinuousRoundedRectangle(30.dp),
-            style = defaultLiquidGlassStyle(
-                isDark = isDark,
-                blurRadius = 18.dp,
-                refractionHeight = 24.dp,
-                refractionAmount = 16.dp,
-            ),
+        // A modal sheet is near-opaque elevated material, not a see-through lens: a translucent
+        // sheet would let the page show through the content being configured.
+        Box(
             modifier = Modifier
-                .widthIn(min = 420.dp, max = 640.dp)
+                .widthIn(min = 420.dp, max = 680.dp)
                 .fillMaxWidth()
+                .clip(ContinuousRoundedRectangle(36.dp))
+                .background(colors.elevatedBackground)
+                .border(0.5.dp, colors.subtleStroke, ContinuousRoundedRectangle(36.dp))
                 .graphicsLayer {
                     translationY = (1f - progress) * 140f
                     scaleX = lerp(0.95f, 1f, clamped)
@@ -275,13 +281,15 @@ private fun SheetOverlayBody(
                 ),
         ) {
             Column(
-                modifier = Modifier.fillMaxWidth().padding(22.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(22.dp),
             ) {
                 // Sheet grabber pill
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterHorizontally)
-                        .size(width = 44.dp, height = 5.dp)
+                        .size(width = 56.dp, height = 4.dp)
                         .clip(CircleShape)
                         .background(colors.content.copy(alpha = 0.25f)),
                 )
@@ -323,7 +331,15 @@ private fun SheetOverlayBody(
                     }
                 }
                 Spacer(Modifier.height(16.dp))
-                request.content(this, onDismiss)
+                // Only the body scrolls; the grabber and title stay pinned to the sheet's shell.
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 460.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    request.content(this, onDismiss)
+                }
             }
         }
     }
@@ -343,19 +359,14 @@ private fun AlertOverlayBody(
         modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.Center,
     ) {
-        GlassSurface(
-            backdrop = backdrop,
-            shape = ContinuousRoundedRectangle(28.dp),
-            style = defaultLiquidGlassStyle(
-                isDark = isDark,
-                blurRadius = 20.dp,
-                refractionHeight = 22.dp,
-                refractionAmount = 15.dp,
-            ),
+        Box(
             modifier = Modifier
-                .width(380.dp)
+                .width(300.dp)
+                .clip(ContinuousRoundedRectangle(34.dp))
+                .background(colors.elevatedBackground)
+                .border(0.5.dp, colors.subtleStroke, ContinuousRoundedRectangle(34.dp))
                 .graphicsLayer {
-                    val s = lerp(0.86f, 1f, progress)
+                    val s = lerp(1.16f, 1f, progress.coerceIn(0f, 1f))
                     scaleX = s
                     scaleY = s
                     alpha = clamped
@@ -367,64 +378,47 @@ private fun AlertOverlayBody(
                 ),
         ) {
             Column(
-                modifier = Modifier.fillMaxWidth().padding(22.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 20.dp),
+                horizontalAlignment = Alignment.Start,
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(
-                            (if (request.destructive) colors.destructive else colors.accent).copy(alpha = 0.18f),
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = MeluXIconResolver.resolve("exclamationmark.triangle"),
-                        contentDescription = null,
-                        tint = if (request.destructive) colors.destructive else colors.accent,
-                        modifier = Modifier.size(22.dp),
-                    )
-                }
-                Spacer(Modifier.height(14.dp))
                 Text(
                     text = request.title,
-                    style = GlasmioTheme.typography.titleLarge,
+                    style = IosTypography.headline.copy(fontWeight = FontWeight.SemiBold),
                     color = colors.content,
                 )
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(6.dp))
                 Text(
                     text = request.message,
-                    style = GlasmioTheme.typography.bodyMedium,
+                    style = IosTypography.subheadline,
                     color = colors.secondaryContent,
                 )
                 Spacer(Modifier.height(20.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .height(40.dp)
-                            .clip(ContinuousRoundedRectangle(14.dp))
-                            .background(colors.content.copy(alpha = 0.10f))
+                            .height(48.dp)
+                            .clip(CapsuleShape())
+                            .background(colors.systemGray5.copy(alpha = 0.72f))
                             .clickable(onClick = onDismiss),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             text = request.cancelLabel,
-                            style = GlasmioTheme.typography.labelLarge,
+                            style = IosTypography.body.copy(fontWeight = FontWeight.SemiBold),
                             color = colors.content,
                         )
                     }
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .height(40.dp)
-                            .clip(ContinuousRoundedRectangle(14.dp))
+                            .height(48.dp)
+                            .clip(CapsuleShape())
                             .background(
-                                (if (request.destructive) colors.destructive else colors.accent).copy(alpha = 0.88f),
+                                if (request.destructive) colors.destructive else colors.accent,
                             )
                             .clickable {
                                 request.onConfirm()
@@ -434,7 +428,7 @@ private fun AlertOverlayBody(
                     ) {
                         Text(
                             text = request.confirmLabel,
-                            style = GlasmioTheme.typography.labelLarge,
+                            style = IosTypography.body.copy(fontWeight = FontWeight.SemiBold),
                             color = Color.White,
                         )
                     }
@@ -515,13 +509,13 @@ private fun LiquidDropdownOverlayBody(
     LiquidMorphSurface(
         backdrop = backdrop,
         incomingRect = curRect,
-        incomingCornerRadius = lerp(22f, 20f, clamped).dp,
+        incomingCornerRadius = lerp(34f, 34f, clamped).dp,
         outgoingRect = outgoingRect,
-        outgoingCornerRadius = 22.dp,
+        outgoingCornerRadius = 34.dp,
         smoothing = smoothingDp,
-        blurRadius = 16.dp,
-        refractionHeight = 22.dp,
-        refractionAmount = 16.dp,
+        blurRadius = 6.dp,
+        refractionHeight = 20.dp,
+        refractionAmount = 14.dp,
         isDark = isDark,
         modifier = Modifier
             .offset { IntOffset(unionLeft.roundToInt(), unionTop.roundToInt()) }
@@ -540,62 +534,59 @@ private fun LiquidDropdownOverlayBody(
                 )
                 .alpha(((clamped - 0.18f) / 0.82f).coerceIn(0f, 1f))
                 .padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
         ) {
             request.items.forEach { item ->
                 val itemTint = when {
                     item.destructive -> colors.destructive
-                    item.selected -> colors.accent
                     else -> colors.content
                 }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(44.dp)
-                        .clip(ContinuousRoundedRectangle(12.dp))
-                        .background(
-                            if (item.selected) colors.accent.copy(alpha = 0.14f) else Color.Transparent,
-                        )
+                        .clip(ContinuousRoundedRectangle(18.dp))
                         .clickable {
                             item.onClick()
                             onDismiss()
                         }
-                        .padding(horizontal = 12.dp),
+                        .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (item.symbolName != null) {
-                        Icon(
-                            imageVector = MeluXIconResolver.resolve(item.symbolName),
-                            contentDescription = null,
-                            tint = itemTint,
-                            modifier = Modifier.size(17.dp),
-                        )
+                    // Fixed leading slot keeps every label on the same optical column.
+                    Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
+                        if (item.selected) {
+                            Icon(
+                                imageVector = MeluXIconResolver.resolve("checkmark"),
+                                contentDescription = null,
+                                tint = colors.accent,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = item.title,
-                            style = GlasmioTheme.typography.bodyMedium.copy(
-                                fontWeight = if (item.selected) FontWeight.SemiBold else FontWeight.Medium,
-                            ),
+                            style = IosTypography.body,
                             color = itemTint,
                             maxLines = 1,
                         )
                         if (item.subtitle != null) {
                             Text(
                                 text = item.subtitle,
-                                style = GlasmioTheme.typography.labelSmall,
+                                style = IosTypography.footnote,
                                 color = colors.secondaryContent,
                                 maxLines = 1,
                             )
                         }
                     }
-                    if (item.selected) {
+                    if (item.symbolName != null) {
                         Icon(
-                            imageVector = MeluXIconResolver.resolve("checkmark"),
+                            imageVector = MeluXIconResolver.resolve(item.symbolName),
                             contentDescription = null,
-                            tint = colors.accent,
-                            modifier = Modifier.size(15.dp),
+                            tint = itemTint.copy(alpha = 0.9f),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }

@@ -244,7 +244,7 @@ class ScriptNetworkPolicy(
         }
     }
 
-    private fun validateHeaders(headers: Map<String, String>) {
+    fun validateHeaders(headers: Map<String, String>) {
         if (headers.size > 32 || headers.entries.sumOf { it.key.length + it.value.length } > 16_384) denied()
         headers.forEach { (key, value) ->
             if (!HEADER_NAME.matches(key) || value.any { it == '\r' || it == '\n' || it == '\u0000' } ||

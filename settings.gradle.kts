@@ -19,4 +19,5 @@ rootProject.name = "MeluX"
 include(":glasmio-skiko")
 include(":melux-core")
 include(":melux-source")
+include(":melux-playback")
 include(":melux-windows")

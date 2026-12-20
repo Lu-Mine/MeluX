@@ -53,6 +53,11 @@ class WindowFrameController(private val window: ComposeWindow) {
         restoreBounds = window.bounds
         maximizedBounds = target
         window.bounds = target
+        // Compose Desktop repaints from the AWT canvas; a programmatic resize needs a validate pass
+        // or the Skia surface keeps the previous size and leaves unpainted edges.
+        window.invalidate()
+        window.validate()
+        window.repaint()
         maximized = true
     }
 
@@ -60,6 +65,9 @@ class WindowFrameController(private val window: ComposeWindow) {
         val previous = restoreBounds ?: return
         maximizedBounds = null
         window.bounds = previous
+        window.invalidate()
+        window.validate()
+        window.repaint()
         maximized = false
     }
 

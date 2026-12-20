@@ -101,6 +101,7 @@ class SourceManager(
             },
             isCurrent = { generations.getOrDefault(packageId, 0L) == generation },
             artworkDirectory = artworkRoot.resolve(packageId).toFile(),
+            assetsDirectory = installed.directory.resolve("assets").toFile(),
         )
     }
 

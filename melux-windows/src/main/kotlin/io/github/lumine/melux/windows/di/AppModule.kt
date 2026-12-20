@@ -1,9 +1,12 @@
 package io.github.lumine.melux.windows.di
 
+import io.github.lumine.melux.core.db.LikeDao
+import io.github.lumine.melux.core.db.PlaybackHistoryDao
 import io.github.lumine.melux.core.db.PlaylistDao
 import io.github.lumine.melux.core.db.PlaylistTrackDao
 import io.github.lumine.melux.core.db.TrackDao
 import io.github.lumine.melux.core.prefs.AppPreferences
+import io.github.lumine.melux.playback.PlaybackCoordinator
 import io.github.lumine.melux.source.script.PluginStore
 import io.github.lumine.melux.source.script.SourceManager
 import io.github.lumine.melux.windows.data.CatalogRepository
@@ -24,6 +27,10 @@ class AppDependencies(
     val manager: SourceManager,
     val store: PluginStore,
     val preferences: AppPreferences,
+    val playback: PlaybackCoordinator,
+    val likeDao: LikeDao,
+    val historyDao: PlaybackHistoryDao,
+    val trackDao: TrackDao,
 )
 
 val appModule = module {
@@ -32,5 +39,5 @@ val appModule = module {
     single { LoginService() }
     single { SourceSession(get<SourceManager>(), get<AppPreferences>(), get()) }
     single { ArtworkLoader { get<SourceSession>().current.value } }
-    single { AppDependencies(get(), get(), get(), get(), get(), get(), get()) }
+    single { AppDependencies(get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get()) }
 }

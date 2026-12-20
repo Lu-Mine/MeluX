@@ -16,6 +16,19 @@ interface CatalogCapability {
     suspend fun getTrack(ref: TrackRef): Track?
 }
 
+interface PlaybackCapability {
+    suspend fun resolvePlayback(
+        trackRef: TrackRef,
+        preferredQuality: PlaybackQuality? = null,
+    ): PlaybackResolution
+
+    suspend fun listQualities(trackRef: TrackRef): List<PlaybackQuality>
+}
+
+interface LyricsCapability {
+    suspend fun getLyrics(trackRef: TrackRef): SourceLyrics?
+}
+
 interface TypedSearchCapability {
     val searchTypes: Set<ContentType>
     suspend fun search(query: String, type: ContentType, page: PageRequest = PageRequest()): SourcePage<SourceItem>

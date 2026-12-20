@@ -11,5 +11,6 @@ fun createMeluxDatabase(): MeluxDatabase {
     return Room.databaseBuilder<MeluxDatabase>(name = MeluxPaths.database.toAbsolutePath().toString())
         .setDriver(BundledSQLiteDriver())
         .setQueryCoroutineContext(Dispatchers.IO)
+        .addMigrations(*MeluxDatabase.MIGRATIONS)
         .build()
 }

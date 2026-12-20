@@ -27,7 +27,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -56,10 +55,12 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import io.github.lumine.melux.glasmio.core.ContinuousRoundedRectangle
+import io.github.lumine.melux.glasmio.core.IosTypography
+import io.github.lumine.melux.glasmio.core.segmentedControlBackground
 import io.github.lumine.melux.glasmio.core.GlasmioTheme
 import io.github.lumine.melux.glasmio.core.MeluXIconResolver
 import io.github.lumine.melux.glasmio.render.ControlLensStyle
@@ -86,25 +87,15 @@ fun LiquidGlassButton(
         animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
     )
 
-    val baseStyle = defaultLiquidGlassStyle(
+    val style = defaultLiquidGlassStyle(
         isDark = colors.isDark,
-        blurRadius = 10.dp,
-        refractionHeight = 16.dp,
-        refractionAmount = 12.dp,
+        prominentTint = if (prominent) colors.accent else null,
     )
-    val style = if (prominent) {
-        baseStyle.copy(
-            tint = colors.accent.copy(alpha = if (colors.isDark) 0.62f else 0.72f),
-            highlightAlpha = 0.92f,
-        )
-    } else {
-        baseStyle
-    }
     val fg = if (prominent) Color.White else colors.content
 
     GlassSurface(
         backdrop = backdrop,
-        shape = ContinuousRoundedRectangle(50),
+        shape = CircleShape,
         style = style,
         contentColor = fg,
         modifier = modifier
@@ -125,9 +116,9 @@ fun LiquidGlassButton(
             ),
     ) {
         Row(
-            modifier = Modifier.fillMaxHeight().padding(horizontal = 16.dp),
+            modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
         ) {
             if (symbolName != null) {
                 Icon(
@@ -142,6 +133,7 @@ fun LiquidGlassButton(
                 style = GlasmioTheme.typography.labelLarge,
                 color = fg,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -161,27 +153,24 @@ fun LiquidGlassSwitch(
         animationSpec = spring(dampingRatio = 0.74f, stiffness = Spring.StiffnessMediumLow),
     )
     val lensLift by animateFloatAsState(
-        targetValue = if (pressed) 1f else 0.72f,
+        targetValue = if (pressed) 1f else 0f,
         animationSpec = spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessMedium),
     )
     val density = LocalDensity.current
-    val trackW = 58.dp
-    val trackH = 32.dp
-    val thumbW = if (pressed) 34.dp else 30.dp
-    val thumbH = 26.dp
-    val pad = 3.dp
+    val trackW = 63.dp
+    val trackH = 28.dp
+    val thumbW = if (pressed) 47.dp else 38.dp
+    val thumbH = if (pressed) 24.dp else 23.dp
+    val pad = 2.5.dp
+    // UIKit system green, as used by every iOS switch track.
+    val onColor = if (colors.isDark) Color(0xFF30D158) else Color(0xFF34C759)
+    val offColor = if (colors.isDark) Color(0x52787880) else Color(0x33787880)
 
     Box(
         modifier = modifier
             .size(trackW, trackH)
             .clip(CircleShape)
-            .background(
-                if (checked) {
-                    colors.accent.copy(alpha = 0.85f)
-                } else {
-                    colors.content.copy(alpha = if (colors.isDark) 0.16f else 0.14f)
-                },
-            )
+            .background(if (checked) onColor else offColor)
             .pointerInput(checked) {
                 detectTapGestures(
                     onPress = {
@@ -222,7 +211,7 @@ fun LiquidGlassSlider(
     val colors = GlasmioTheme.colors
     var dragging by remember { mutableStateOf(false) }
     val lensBoost by animateFloatAsState(
-        targetValue = if (dragging) 1f else 0.65f,
+        targetValue = if (dragging) 1f else 0f,
         animationSpec = spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessMedium),
     )
     val fraction = ((value - valueRange.start) / (valueRange.endInclusive - valueRange.start).coerceAtLeast(0.0001f))
@@ -304,60 +293,91 @@ fun LiquidGlassSegmentedControl(
         targetValue = selectedIndex.toFloat(),
         animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
     )
+    var dragging by remember { mutableStateOf(false) }
+    val lensLift by animateFloatAsState(
+        targetValue = if (dragging) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.76f, stiffness = Spring.StiffnessMedium),
+    )
+    // UIKit's resting segmented indicator is a solid fill, not a transparent lens.
+    val solidIndicator = if (colors.isDark) Color(0xFF636366) else Color.White
 
-    GlassSurface(
-        backdrop = backdrop,
-        shape = ContinuousRoundedRectangle(50),
-        style = defaultLiquidGlassStyle(
-            isDark = colors.isDark,
-            blurRadius = 10.dp,
-            refractionHeight = 14.dp,
-            refractionAmount = 10.dp,
-        ),
-        modifier = modifier.height(42.dp),
+    Box(
+        modifier = modifier
+            .height(32.dp)
+            .clip(CircleShape)
+            .background(colors.segmentedControlBackground),
     ) {
         BoxWithConstraints(
-            modifier = Modifier.fillMaxSize().padding(3.dp),
+            modifier = Modifier.fillMaxSize().padding(2.dp),
         ) {
             val count = options.size.coerceAtLeast(1)
             val segW = maxWidth / count
             val density = LocalDensity.current
             val segWPx = with(density) { segW.toPx() }
 
-            // Sliding Control Lens indicator refracting underlying backdrop
+            // Resting: solid capsule. Pressed/dragged: it lifts into a magnifying control lens.
             Box(
                 modifier = Modifier
                     .offset { IntOffset((animatedIndex * segWPx).roundToInt(), 0) }
                     .width(segW)
                     .fillMaxHeight()
-                    .controlLensBackdrop(
-                        backdrop = backdrop,
-                        shape = ContinuousRoundedRectangle(50),
-                        lensStyle = ControlLensStyle.SegmentedIndicator,
-                        activeProgress = { 0.92f },
-                        isDark = colors.isDark,
+                    .then(
+                        if (lensLift > 0.01f) {
+                            Modifier
+                                .clip(CircleShape)
+                                .background(solidIndicator.copy(alpha = 1f - lensLift))
+                                .controlLensBackdrop(
+                                    backdrop = backdrop,
+                                    shape = CircleShape,
+                                    lensStyle = ControlLensStyle.SegmentedIndicator,
+                                    activeProgress = { lensLift },
+                                    isDark = colors.isDark,
+                                )
+                        } else {
+                            Modifier
+                                .clip(CircleShape)
+                                .background(solidIndicator)
+                        },
                     ),
             )
 
-            Row(modifier = Modifier.fillMaxSize()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(options.size) {
+                        detectTapGestures { offset ->
+                            val idx = (offset.x / size.width.toFloat() * options.size)
+                                .toInt().coerceIn(0, options.lastIndex)
+                            onSelect(idx)
+                        }
+                    }
+                    .pointerInput(options.size) {
+                        detectHorizontalDragGestures(
+                            onDragStart = { dragging = true },
+                            onDragEnd = { dragging = false },
+                            onDragCancel = { dragging = false },
+                            onHorizontalDrag = { change, _ ->
+                                change.consume()
+                                val idx = (change.position.x / size.width.toFloat() * options.size)
+                                    .toInt().coerceIn(0, options.lastIndex)
+                                if (idx != selectedIndex) onSelect(idx)
+                            },
+                        )
+                    },
+            ) {
                 options.forEachIndexed { idx, label ->
                     val selected = idx == selectedIndex
                     Box(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
-                            .clip(ContinuousRoundedRectangle(50))
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = { onSelect(idx) },
-                            ),
+                            .clip(CircleShape),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             text = label,
-                            style = GlasmioTheme.typography.labelMedium.copy(
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            style = IosTypography.subheadline.copy(
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                             ),
                             color = if (selected) colors.content else colors.secondaryContent,
                             maxLines = 1,

@@ -5,8 +5,12 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import io.github.lumine.melux.core.model.AlbumRef
 import io.github.lumine.melux.core.model.ArtistRef
+import io.github.lumine.melux.core.model.AudioResource
+import io.github.lumine.melux.core.model.CachePolicy
 import io.github.lumine.melux.core.model.ContentType
+import io.github.lumine.melux.core.model.LyricFormat
 import io.github.lumine.melux.core.model.PageRequest
+import io.github.lumine.melux.core.model.PlaybackQuality
 import io.github.lumine.melux.core.model.PlaylistEditAction
 import io.github.lumine.melux.core.model.PlaylistRef
 import io.github.lumine.melux.core.model.ProviderAccountId
@@ -27,6 +31,7 @@ import io.github.lumine.melux.core.model.SourceFeedPage
 import io.github.lumine.melux.core.model.SourceFeedSection
 import io.github.lumine.melux.core.model.SourceFeedTarget
 import io.github.lumine.melux.core.model.SourceItem
+import io.github.lumine.melux.core.model.SourceLyrics
 import io.github.lumine.melux.core.model.SourcePage
 import io.github.lumine.melux.core.model.SourcePlaylist
 import io.github.lumine.melux.core.model.Track
@@ -42,7 +47,14 @@ internal class ScriptContentParser(
     private val features: Map<String, Set<String>> = emptyMap(),
     private val featureRoutes: Set<String> = emptySet(),
     private val artworkAllowed: (String) -> Boolean = { true },
+    private val audioUrlResolver: (String) -> ResolvedAudioTarget = { url -> ResolvedAudioTarget(url) },
+    private val headersValidator: (Map<String, String>) -> Unit = {},
+    private val clockEpochMs: () -> Long = System::currentTimeMillis,
 ) {
+    internal data class ResolvedAudioTarget(
+        val url: String,
+        val sizeBytes: Long? = null,
+    )
     fun track(value: JsonObject): Track {
         if (apiVersion == 1) return legacyTrack(value)
         val artists = optionalArray(value, "artists", 50).map { element ->
@@ -292,6 +304,195 @@ internal class ScriptContentParser(
     fun boolean(value: JsonElement): Boolean =
         value.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }?.asBoolean ?: invalid()
 
+    fun quality(element: JsonElement): PlaybackQuality {
+        if (element.isJsonPrimitive) {
+            return PlaybackQuality.fromId(string(element, 64))
+        }
+        val obj = element.takeIf { it.isJsonObject }?.asJsonObject ?: invalid()
+        val id = text(obj, "id", 64)
+        val base = PlaybackQuality.fromId(id)
+        val label = optionalText(obj, "label", 128)?.takeIf(String::isNotBlank) ?: base.label
+        val bitrateKbps = optionalPositiveInt(obj, "bitrateKbps") ?: base.bitrateKbps
+        val codec = (optionalText(obj, "codec", 32) ?: optionalText(obj, "format", 32))
+            ?.takeIf(String::isNotBlank) ?: base.codec
+        val lossless = optionalBoolean(obj, "lossless") ?: base.lossless
+        val hiRes = optionalBoolean(obj, "hiRes") ?: base.hiRes
+        return PlaybackQuality(
+            id = id,
+            label = label,
+            bitrateKbps = bitrateKbps,
+            codec = codec,
+            lossless = lossless,
+            hiRes = hiRes,
+        )
+    }
+
+    fun qualitiesPage(value: JsonElement): Pair<List<PlaybackQuality>, String?> {
+        val (array, nextCursor) = when {
+            value.isJsonArray -> value.asJsonArray to null
+            value.isJsonObject -> {
+                val obj = value.asJsonObject
+                val items = array(obj, "items", MAX_QUALITIES)
+                val next = optionalText(obj, "nextCursor", 128)?.also { if (it.isEmpty()) invalid() }
+                items to next
+            }
+            else -> invalid()
+        }
+        if (array.size() > MAX_QUALITIES) invalid()
+        val parsed = array.map(::quality)
+        return parsed to nextCursor
+    }
+
+    fun audioResource(value: JsonObject): AudioResource {
+        val rawUrl = optionalNonBlankText(value, "uri", 8192)
+            ?: optionalNonBlankText(value, "url", 8192)
+            ?: invalid()
+        val resolvedTarget = try {
+            audioUrlResolver(rawUrl)
+        } catch (error: SourceException) {
+            if (error.code == SourceErrorCode.PLUGIN) {
+                throw SourceException(SourceErrorCode.INVALID_RESPONSE, "Source returned an invalid audio resource")
+            }
+            throw error
+        }
+        val qualityElement = value.get("quality") ?: invalid()
+        val quality = quality(qualityElement)
+        val headers = parseHeaders(value)
+        try {
+            headersValidator(headers)
+        } catch (error: SourceException) {
+            if (error.code == SourceErrorCode.PLUGIN) {
+                throw SourceException(SourceErrorCode.INVALID_RESPONSE, "Source returned invalid audio headers")
+            }
+            throw error
+        }
+        val mimeType = optionalText(value, "mimeType", 100)?.also { if (it.isBlank()) invalid() }
+        val bitrateKbps = optionalPositiveInt(value, "bitrateKbps") ?: quality.bitrateKbps
+        val durationMs = optionalLong(value, "durationMs")
+        val expiresAtEpochMs = (optionalLong(value, "expiresAtMs") ?: optionalLong(value, "expiresAtEpochMs"))
+            ?.also { if (it <= clockEpochMs()) invalid() }
+        val reportedSize = (optionalLong(value, "contentLength") ?: optionalLong(value, "sizeBytes"))
+            ?.also { if (it <= 0L) invalid() }
+        val sizeBytes = resolvedTarget.sizeBytes ?: reportedSize
+        val contentId = optionalText(value, "contentId", 256)?.also { if (it.isBlank()) invalid() }
+        val cachePolicy = parseCachePolicy(value)
+        return AudioResource(
+            url = resolvedTarget.url,
+            quality = quality,
+            headers = headers,
+            mimeType = mimeType,
+            bitrateKbps = bitrateKbps,
+            durationMs = durationMs,
+            expiresAtEpochMs = expiresAtEpochMs,
+            cachePolicy = cachePolicy,
+            sizeBytes = sizeBytes,
+            contentId = contentId,
+        )
+    }
+
+    fun optionalAvailableQualities(value: JsonObject): List<PlaybackQuality> {
+        val raw = value.get("availableQualities")?.takeUnless { it.isJsonNull } ?: return emptyList()
+        val arr = raw.takeIf { it.isJsonArray }?.asJsonArray ?: invalid()
+        if (arr.size() > MAX_QUALITIES) invalid()
+        val seen = LinkedHashMap<String, PlaybackQuality>()
+        arr.forEach { element ->
+            val q = quality(element)
+            seen.putIfAbsent(q.id, q)
+        }
+        return seen.values.toList()
+    }
+
+    fun lyrics(value: JsonObject): SourceLyrics {
+        val rawText = optionalText(value, "text", MAX_LYRIC_LENGTH)
+        val explicitLrc = optionalText(value, "lrc", MAX_LYRIC_LENGTH)
+        val translatedLrc = optionalText(value, "translatedLrc", MAX_LYRIC_LENGTH)
+            ?: optionalText(value, "translation", MAX_LYRIC_LENGTH)
+        val romanizedLrc = optionalText(value, "romanizedLrc", MAX_LYRIC_LENGTH)
+            ?: optionalText(value, "romanization", MAX_LYRIC_LENGTH)
+            ?: optionalText(value, "romalrc", MAX_LYRIC_LENGTH)
+        val explicitVerbatim = optionalText(value, "verbatimText", MAX_LYRIC_LENGTH)
+            ?: optionalText(value, "verbatim", MAX_LYRIC_LENGTH)
+            ?: optionalText(value, "yrc", MAX_LYRIC_LENGTH)
+            ?: optionalText(value, "ttml", MAX_LYRIC_LENGTH)
+            ?: optionalText(value, "qrc", MAX_LYRIC_LENGTH)
+        val isPureMusic = optionalBoolean(value, "isPureMusic") ?: optionalBoolean(value, "pureMusic") ?: false
+        val offsetMs = optionalSignedLong(value, "offsetMs", -MAX_LYRIC_OFFSET_MS..MAX_LYRIC_OFFSET_MS) ?: 0L
+        val sourceName = optionalText(value, "sourceName", 100)?.takeIf(String::isNotBlank)
+        val explicitFormat = optionalText(value, "format", 32)?.let { raw ->
+            LyricFormat.entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: invalid()
+        }
+
+        if (rawText == null && explicitLrc == null && explicitVerbatim == null && !isPureMusic) {
+            invalid()
+        }
+
+        val (lrc, verbatimText, format) = if (explicitLrc == null && explicitVerbatim == null && rawText != null) {
+            val resolvedFormat = explicitFormat ?: SourceLyrics.inferFormat(rawText, null)
+            if (resolvedFormat == LyricFormat.YRC || resolvedFormat == LyricFormat.TTML || resolvedFormat == LyricFormat.QRC) {
+                Triple(null, rawText, resolvedFormat)
+            } else {
+                Triple(rawText, null, resolvedFormat)
+            }
+        } else {
+            val lrcText = explicitLrc ?: rawText
+            val resolvedFormat = explicitFormat ?: SourceLyrics.inferFormat(lrcText, explicitVerbatim)
+            Triple(lrcText, explicitVerbatim, resolvedFormat)
+        }
+
+        return SourceLyrics(
+            lrc = lrc,
+            translatedLrc = translatedLrc,
+            romanizedLrc = romanizedLrc,
+            verbatimText = verbatimText,
+            format = format,
+            offsetMs = offsetMs,
+            isPureMusic = isPureMusic,
+            sourceName = sourceName,
+        )
+    }
+
+    private fun parseHeaders(value: JsonObject): Map<String, String> {
+        val raw = value.get("headers")?.takeUnless { it.isJsonNull } ?: return emptyMap()
+        if (!raw.isJsonObject) invalid()
+        val obj = raw.asJsonObject
+        if (obj.size() > 32) invalid()
+        val result = LinkedHashMap<String, String>(obj.size())
+        obj.entrySet().forEach { (key, entry) ->
+            if (!entry.isJsonPrimitive || !entry.asJsonPrimitive.isString) invalid()
+            result[key] = entry.asString
+        }
+        return result
+    }
+
+    private fun parseCachePolicy(value: JsonObject): CachePolicy {
+        val raw = value.get("cachePolicy")?.takeUnless { it.isJsonNull } ?: return CachePolicy.ALLOW_CACHE
+        return when (string(raw, 32)) {
+            "ALLOW", "ALLOW_CACHE" -> CachePolicy.ALLOW_CACHE
+            "NO_STORE" -> CachePolicy.NO_STORE
+            else -> invalid()
+        }
+    }
+
+    private fun optionalPositiveInt(value: JsonObject, key: String): Int? = optionalLong(value, key)?.let {
+        if (it <= 0L || it > Int.MAX_VALUE) invalid()
+        it.toInt()
+    }
+
+    private fun optionalSignedLong(value: JsonObject, key: String, range: LongRange): Long? =
+        value.get(key)?.takeUnless { it.isJsonNull }?.let {
+            if (!it.isJsonPrimitive || !it.asJsonPrimitive.isNumber) invalid()
+            try {
+                it.asBigDecimal.toBigIntegerExact().longValueExact().also { number ->
+                    if (number !in range) invalid()
+                }
+            } catch (_: ArithmeticException) {
+                invalid()
+            }
+        }
+
+    private fun optionalNonBlankText(value: JsonObject, key: String, max: Int): String? =
+        value.get(key)?.takeUnless { it.isJsonNull }?.let { string(it, max, allowEmpty = false) }
+
     /** Artwork outside the source's network grants is dropped without opening a connection. */
     private fun artwork(value: JsonObject, key: String = "artworkUrl"): String {
         val url = optionalText(value, key, 8192).orEmpty()
@@ -343,5 +544,8 @@ internal class ScriptContentParser(
 
     private companion object {
         val PARAMETER_KEY = Regex("[A-Za-z][A-Za-z0-9_]{0,39}")
+        const val MAX_QUALITIES = 32
+        const val MAX_LYRIC_LENGTH = 512_000
+        const val MAX_LYRIC_OFFSET_MS = 300_000L
     }
 }

@@ -8,6 +8,7 @@ import io.github.lumine.melux.core.model.AlbumCapability
 import io.github.lumine.melux.core.model.AlbumRef
 import io.github.lumine.melux.core.model.ArtistCapability
 import io.github.lumine.melux.core.model.ArtistRef
+import io.github.lumine.melux.core.model.AudioHandle
 import io.github.lumine.melux.core.model.CatalogCapability
 import io.github.lumine.melux.core.model.CollectionCapability
 import io.github.lumine.melux.core.model.ContentRef
@@ -17,8 +18,12 @@ import io.github.lumine.melux.core.model.FeedKind
 import io.github.lumine.melux.core.model.LibraryCapability
 import io.github.lumine.melux.core.model.LibraryCollection
 import io.github.lumine.melux.core.model.LikeCapability
+import io.github.lumine.melux.core.model.LyricsCapability
 import io.github.lumine.melux.core.model.MusicProvider
 import io.github.lumine.melux.core.model.PageRequest
+import io.github.lumine.melux.core.model.PlaybackCapability
+import io.github.lumine.melux.core.model.PlaybackQuality
+import io.github.lumine.melux.core.model.PlaybackResolution
 import io.github.lumine.melux.core.model.PlaylistCapability
 import io.github.lumine.melux.core.model.PlaylistEditAction
 import io.github.lumine.melux.core.model.PlaylistRef
@@ -31,6 +36,7 @@ import io.github.lumine.melux.core.model.SourceErrorCode
 import io.github.lumine.melux.core.model.SourceException
 import io.github.lumine.melux.core.model.SourceFeedPage
 import io.github.lumine.melux.core.model.SourceItem
+import io.github.lumine.melux.core.model.SourceLyrics
 import io.github.lumine.melux.core.model.SourcePage
 import io.github.lumine.melux.core.model.SourcePlaylist
 import io.github.lumine.melux.core.model.SourceStatus
@@ -42,6 +48,7 @@ import java.io.File
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -63,9 +70,10 @@ class ScriptMusicProvider internal constructor(
     private val saveState: (PluginState) -> Unit,
     private val isCurrent: () -> Boolean,
     private val artworkDirectory: File,
-) : MusicProvider, CatalogCapability, TypedSearchCapability, AlbumCapability, ArtistCapability,
-    PlaylistCapability, FeedCapability, AccountCapability, LibraryCapability, LikeCapability,
-    CollectionCapability, SourceFeatureCapability {
+    private val assetsDirectory: File? = null,
+) : MusicProvider, CatalogCapability, PlaybackCapability, LyricsCapability, TypedSearchCapability,
+    AlbumCapability, ArtistCapability, PlaylistCapability, FeedCapability, AccountCapability,
+    LibraryCapability, LikeCapability, CollectionCapability, SourceFeatureCapability {
 
     override val id: String = manifest.providerId
     override val instanceId = ProviderInstanceId(manifest.instanceId)
@@ -97,6 +105,8 @@ class ScriptMusicProvider internal constructor(
         features = manifest.features,
         featureRoutes = manifest.featureRoutes,
         artworkAllowed = { url -> runCatching { network.validateUrl(url) }.isSuccess },
+        audioUrlResolver = ::resolveAudioTarget,
+        headersValidator = network::validateHeaders,
     )
 
     @Volatile
@@ -133,6 +143,110 @@ class ScriptMusicProvider internal constructor(
         if (result.isJsonNull) return null
         return parser.track(result.asJsonObject).also { if (it.ref != ref) invalid() }
     }
+
+    override suspend fun resolvePlayback(
+        trackRef: TrackRef,
+        preferredQuality: PlaybackQuality?,
+    ): PlaybackResolution {
+        requireRef(trackRef)
+        val requested = (preferredQuality ?: PlaybackQuality.EXHIGH).id
+        val result = resolvePlaybackJson(trackRef, requested)
+        val parsed = parser.audioResource(result)
+        val handle = AudioHandle("melux-audio://${instanceId.value}/${UUID.randomUUID()}")
+        val resource = parsed.copy(handle = handle)
+        val declaredQualities = parser.optionalAvailableQualities(result)
+        val availableQualities = if (declaredQualities.isNotEmpty()) declaredQualities else listOf(resource.quality)
+        return PlaybackResolution(
+            trackRef = trackRef,
+            resource = resource,
+            availableQualities = availableQualities,
+            selectedQuality = resource.quality,
+            resolvedTrackRef = trackRef,
+            providerId = id,
+            instanceId = instanceId,
+        )
+    }
+
+    override suspend fun listQualities(trackRef: TrackRef): List<PlaybackQuality> {
+        requireRef(trackRef)
+        if ("playback.qualities" !in manifest.capabilities) return emptyList()
+        val collected = LinkedHashMap<String, PlaybackQuality>()
+        val seenCursors = mutableSetOf<String>()
+        var cursor: String? = null
+        repeat(MAX_QUALITY_SEGMENTS) {
+            val raw = invoke(
+                "playback.qualities",
+                refParams("trackId", trackRef).apply {
+                    cursor?.let { addProperty("cursor", it) }
+                },
+            )
+            val (pageItems, nextCursor) = parser.qualitiesPage(raw)
+            pageItems.forEach { quality ->
+                collected.putIfAbsent(quality.id, quality)
+                if (collected.size > MAX_QUALITIES) invalid()
+            }
+            if (nextCursor == null) return collected.values.toList()
+            if (!seenCursors.add(nextCursor)) invalid()
+            cursor = nextCursor
+        }
+        invalid()
+    }
+
+    override suspend fun getLyrics(trackRef: TrackRef): SourceLyrics? {
+        requireRef(trackRef)
+        val result = try {
+            invoke("lyrics.get", refParams("trackId", trackRef))
+        } catch (error: SourceException) {
+            if (error.code == SourceErrorCode.NOT_FOUND) return null
+            throw error
+        }
+        if (result.isJsonNull) return null
+        val obj = result.takeIf { it.isJsonObject }?.asJsonObject ?: invalid()
+        val parsed = parser.lyrics(obj)
+        return if (parsed.sourceName == null) parsed.copy(sourceName = displayName) else parsed
+    }
+
+    private suspend fun resolvePlaybackJson(ref: TrackRef, quality: String): JsonObject {
+        val seenCursors = mutableSetOf<String>()
+        var cursor: String? = null
+        repeat(MAX_QUALITY_SEGMENTS) {
+            val raw = invoke(
+                "playback.resolve",
+                JsonObject().apply {
+                    addProperty("trackId", ref.trackId)
+                    addProperty("quality", quality)
+                    cursor?.let { addProperty("cursor", it) }
+                },
+            )
+            val obj = raw.takeIf { it.isJsonObject }?.asJsonObject ?: invalid()
+            if (obj.has("uri") || obj.has("url")) return obj
+            val next = obj.get("nextCursor")
+                ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
+                ?.asString ?: invalid()
+            if (next.length !in 1..128 || !seenCursors.add(next)) invalid()
+            cursor = next
+        }
+        invalid()
+    }
+
+    private fun resolveAudioTarget(rawUrl: String): ScriptContentParser.ResolvedAudioTarget {
+        if (rawUrl.startsWith("asset://")) {
+            val name = rawUrl.removePrefix("asset://")
+            if (!ASSET_NAME.matches(name) || assetsDirectory == null) invalidAudio()
+            val base = assetsDirectory.canonicalFile
+            val asset = File(base, name).canonicalFile
+            if (!asset.isFile || !asset.path.startsWith(base.path + File.separator)) invalidAudio()
+            return ScriptContentParser.ResolvedAudioTarget(
+                url = asset.toURI().toString(),
+                sizeBytes = asset.length().takeIf { it > 0L },
+            )
+        }
+        network.validateUrl(rawUrl)
+        return ScriptContentParser.ResolvedAudioTarget(url = rawUrl)
+    }
+
+    private fun invalidAudio(): Nothing =
+        throw SourceException(SourceErrorCode.INVALID_RESPONSE, "Source returned an invalid audio resource")
 
     override suspend fun search(query: String, type: ContentType, page: PageRequest): SourcePage<SourceItem> {
         if (type !in searchTypes) throw SourceException(SourceErrorCode.UNSUPPORTED)
@@ -417,6 +531,9 @@ class ScriptMusicProvider internal constructor(
 
     private companion object {
         const val MAX_SEGMENTS = 9
+        const val MAX_QUALITY_SEGMENTS = 3
+        const val MAX_QUALITIES = 32
+        val ASSET_NAME = Regex("[A-Za-z0-9._-]+\\.(wav|mp3|flac|m4a|ogg|opus|aac)")
         val AUTH_ERRORS = setOf(SourceErrorCode.AUTH_REQUIRED, SourceErrorCode.AUTH_EXPIRED)
         val IMAGE_KEYS = setOf("avatarUrl", "backgroundUrl", "coverUrl", "picUrl", "artworkUrl", "avatarBadgeUrl", "imageUrl", "iconUrl")
     }

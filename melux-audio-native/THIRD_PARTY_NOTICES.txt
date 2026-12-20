@@ -1,0 +1,38 @@
+Third-Party Notices — melux-audio-native
+========================================
+
+BeatNet
+-------
+`assets/beatnet_weights.bin` is a binary weight export of Mojtaba Heydari's
+BeatNet `model_1_weights.pt` (https://github.com/mjhydri/BeatNet), licensed
+under the Creative Commons Attribution 4.0 International License (CC BY 4.0):
+https://creativecommons.org/licenses/by/4.0/
+
+Changes from upstream BeatNet:
+- Weights were exported to a fixed 1x1600x272 (32-second @ 50 fps) binary float32
+  layout (1,609,300 bytes) in upstream MeiloX and embedded/loaded in C++20 for
+  Windows x64 MSVC/Clang-CL in `src/beatnet_native.cpp`.
+
+MeiloX / Mei
+------------
+DSP parameters and inference structure in `biquad_eq.hpp`, `spectrum_tap.hpp`,
+`deck_mixer.hpp`, and `beatnet_native.cpp` are adapted from upstream MeiloX
+(GNU General Public License v3) and Mei (Apache License, Version 2.0):
+- `TenBandEqualizer.kt`: 10-band center frequencies (31.25 Hz – 16 kHz) and Q = 1.4
+- `PcmSpectrumAnalyzer.kt`: 30 Hz DC-block + 300 Hz / 3500 Hz 3-band energy split
+- `AutoMixController.kt`: EqualPower smoothstep cosine/sine crossfade curve
+- `beatnet_native.cpp` & `BeatNetAutoMixAnalyzer.kt`: Conv1D + 2-layer LSTM inference
+  and 136-band log-spaced spectral feature extraction
+
+miniaudio
+---------
+`wasapi_output.cpp` integrates single-header `miniaudio.h`
+(https://github.com/mackron/miniaudio), dual-licensed under Public Domain
+(Unlicense) and MIT-0.
+
+FFmpeg (LGPL Dynamic Libraries)
+-------------------------------
+`ffmpeg_decoder.cpp` dynamically links against LGPL-configured FFmpeg shared
+libraries (`libavformat`, `libavcodec`, `libavutil`, `libswresample`) under the
+GNU Lesser General Public License (LGPL) version 2.1 or later:
+https://www.ffmpeg.org/legal.html

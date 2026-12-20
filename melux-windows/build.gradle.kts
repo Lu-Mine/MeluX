@@ -9,6 +9,7 @@ plugins {
 dependencies {
     implementation(project(":melux-core"))
     implementation(project(":melux-source"))
+    implementation(project(":melux-playback"))
     implementation(project(":glasmio-skiko"))
     // `SourceFeatureCapability.invokeFeature` takes a Gson `JsonObject`; melux-source keeps Gson internal.
     implementation(libs.gson)
@@ -22,6 +23,7 @@ dependencies {
 compose.desktop {
     application {
         mainClass = "io.github.lumine.melux.windows.MainKt"
+
 
         nativeDistributions {
             targetFormats(TargetFormat.Msi, TargetFormat.Exe)

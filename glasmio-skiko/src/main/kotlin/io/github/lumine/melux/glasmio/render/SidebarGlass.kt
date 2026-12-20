@@ -4,8 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Adapted from Glasmio SidebarBackgroundExtensionBackdrop.kt & SidebarGlassFilter.kt (main@64b2d00).
- * Implements mirrored adjoining-edge reflection, 13-tap separable variable Gaussian extension blur,
- * 13-tap mip pyramid, and SidebarFaceShader on Skiko Desktop.
+ * Implements mirrored adjoining-edge reflection, materialized 13-tap separable variable Gaussian
+ * extension blur, 6-level 13-tap mip pyramid, SidebarFaceShader, exterior 0.533pt optical rim,
+ * analytical Gaussian drop shadow, and NativeVibrantColorMatrix specular highlight.
  */
 
 package io.github.lumine.melux.glasmio.render
@@ -23,13 +24,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.GraphicsContext
 import androidx.compose.ui.graphics.Paint
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.drawscope.withTransform
-import androidx.compose.ui.graphics.layer.CompositingStrategy
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -43,8 +41,8 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 
-private val SidebarReflectionFalloff = Array(33) { index ->
-    val d = index / 32f
+private val SidebarReflectionFalloff = Array(65) { index ->
+    val d = index / 64f
     val alpha = (1f - d) / (1f + 3f * d)
     d to Color.White.copy(alpha = alpha.coerceIn(0f, 1f))
 }
@@ -55,54 +53,60 @@ private val SidebarReflectionFalloff = Array(33) { index ->
  */
 const val SidebarExtensionBlurShader = """
 uniform shader content;
+uniform float2 bounds;
 uniform float edge;
 uniform float maskWidth;
 uniform float maximumSigma;
 uniform float outsideDirection;
 uniform float2 axis;
 
+half4 sampleExt(float2 c) {
+    return content.eval(clamp(c, float2(0.5), max(bounds - float2(0.5), float2(0.5))));
+}
+
 half4 main(float2 coord) {
     float outside = (edge - coord.x) * outsideDirection;
-    if (outside <= 0.0) return content.eval(coord);
+    if (outside <= 0.0) return sampleExt(coord);
     float sigma = maximumSigma * clamp(outside / max(maskWidth, 0.001), 0.0, 1.0);
-    if (sigma <= 0.01) return content.eval(coord);
+    if (sigma <= 0.01) return sampleExt(coord);
     float2 step = axis * (sigma * 0.5);
-    float4 color = float4(content.eval(coord)) * 0.1996756275;
-    color += (float4(content.eval(coord + step)) + float4(content.eval(coord - step))) * 0.1762131228;
-    color += (float4(content.eval(coord + step * 2.0)) + float4(content.eval(coord - step * 2.0))) * 0.1211093901;
-    color += (float4(content.eval(coord + step * 3.0)) + float4(content.eval(coord - step * 3.0))) * 0.0648251851;
-    color += (float4(content.eval(coord + step * 4.0)) + float4(content.eval(coord - step * 4.0))) * 0.0270231576;
-    color += (float4(content.eval(coord + step * 5.0)) + float4(content.eval(coord - step * 5.0))) * 0.0087731348;
-    color += (float4(content.eval(coord + step * 6.0)) + float4(content.eval(coord - step * 6.0))) * 0.0022181959;
+    float4 color = float4(sampleExt(coord)) * 0.1996756275;
+    color += (float4(sampleExt(coord + step)) + float4(sampleExt(coord - step))) * 0.1762131228;
+    color += (float4(sampleExt(coord + step * 2.0)) + float4(sampleExt(coord - step * 2.0))) * 0.1211093901;
+    color += (float4(sampleExt(coord + step * 3.0)) + float4(sampleExt(coord - step * 3.0))) * 0.0648251851;
+    color += (float4(sampleExt(coord + step * 4.0)) + float4(sampleExt(coord - step * 4.0))) * 0.0270231576;
+    color += (float4(sampleExt(coord + step * 5.0)) + float4(sampleExt(coord - step * 5.0))) * 0.0087731348;
+    color += (float4(sampleExt(coord + step * 6.0)) + float4(sampleExt(coord - step * 6.0))) * 0.0022181959;
     return half4(color);
 }
 """
 
 /**
- * Planar SidebarRecipe.FaceEffect operating over the packed 13-tap Mip Atlas.
+ * Planar SidebarRecipe.FaceEffect operating over the 6-level 13-tap Mip Pyramid,
+ * completed with exact CASDF AA coverage, exterior 0.533pt optical rim, inner Gaussian ring,
+ * analytical drop shadow, and NativeVibrantColorMatrix specular edge highlight.
  */
-const val SidebarFaceShader = NativeAtlasSamplingFunctions + """
+const val SidebarFaceShader =
+    GlassSdfShader +
+    NativeAtlasSamplingFunctions +
+    NativeGlassEdgeFunctions +
+    NativeCasdfHighlightMaskFunctions +
+    NativeGlassStrokeAndTintMaskFunctions +
+    NativeVibrantColorMatrixFunctions + """
+uniform float2 captureOrigin;
+uniform float pointScale;
 uniform float2 sidebarRadii;
 uniform float3 sidebarFillWeights;
 uniform float4 sidebarFace;
 uniform float sidebarWhiteFill;
+uniform float keyThreshold;
+uniform float highlightAlpha;
+uniform float4 shadowParams;
+// 1.0 selects the planar (UIKit docked column) face: no exterior optical rim, no inner ring,
+// no drop shadow, no specular highlight. Only the materialised extension blur remains.
+uniform float planarFace;
 
-half4 main(float2 coordinate) {
-    if (coordinate.x < 0.0 || coordinate.y < 0.0 ||
-        coordinate.x >= nativeAtlasBaseSize.x || coordinate.y >= nativeAtlasBaseSize.y) {
-        return half4(0.0);
-    }
-    float4 primary = nativeAtlasSample(coordinate, nativeGlassLod(sidebarRadii.x));
-    float3 color = primary.rgb / max(primary.a, 0.000001);
-    float lod = nativeGlassLod(sidebarRadii.y);
-    float offset = lod * 0.25;
-    float4 sampledFill = (nativeAtlasSample(coordinate - offset, lod)
-        + nativeAtlasSample(coordinate + offset, lod)) * 0.5;
-    float3 fill = sampledFill.rgb / max(sampledFill.a, 0.000001);
-    color = sidebarFillWeights.x * min(color, fill)
-        + sidebarFillWeights.y * max(color, fill)
-        + (1.0 - sidebarFillWeights.x - sidebarFillWeights.y) * color;
-    color = mix(color, fill, sidebarFillWeights.z);
+float3 applySidebarFace(float3 color) {
     float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
     float gain = clamp(1.0 - luma * (1.0 - sidebarFace.w), 0.0, 1.0);
     color = mix(float3(luma * gain), color * gain, 1.0 + 0.3 * (1.0 - gain));
@@ -110,7 +114,84 @@ half4 main(float2 coordinate) {
     color = (luma * (sidebarFace.z - sidebarFace.y) + sidebarFace.y)
         + (color - luma) * sidebarFace.x;
     color = mix(color, float3(1.0), sidebarWhiteFill);
-    return half4(clamp(color, 0.0, 1.0), 1.0);
+    return color;
+}
+
+half4 main(float2 coordinate) {
+    if (coordinate.x < 0.0 || coordinate.y < 0.0 ||
+        coordinate.x >= nativeAtlasBaseSize.x || coordinate.y >= nativeAtlasBaseSize.y) {
+        return half4(0.0);
+    }
+
+    float2 localP = coordinate - captureOrigin;
+    float3 field = glassField(localP, 0.0);
+    float coverage = nativeGlassShapeCoverage(field, 1.0);
+    float key = coverage < 1.0 ? nativeGlassStrokeKeyFill(field, pointScale, 1.0, keyThreshold) : 0.0;
+
+    key *= (1.0 - planarFace);
+
+    float shiftedDist = glassDistance(localP - float2(0.0, shadowParams.z));
+    float ring = coverage > 0.0 ? nativeGlassRingCoverage(shiftedDist, coverage, pointScale, 0.0) : 0.0;
+    ring *= (1.0 - planarFace);
+    float shadow = (shadowParams.x > 0.0 && shadowParams.y > 0.0)
+        ? nativeGaussianTail(shiftedDist / shadowParams.x) * shadowParams.y
+        : 0.0;
+
+    if (coverage <= 0.0001 && key <= 0.0001 && shadow <= 0.0001) {
+        return half4(0.0);
+    }
+
+    float shadowAlpha = clamp(shadow * shadowParams.w, 0.0, 1.0);
+    if (coverage <= 0.0001 && key <= 0.0001) {
+        return half4(0.0, 0.0, 0.0, shadowAlpha);
+    }
+
+    float4 origSample = nativeMipLevelSample(coordinate, 0);
+    float3 original = origSample.rgb / max(origSample.a, 0.000001);
+
+    float3 faceRgb = original;
+    if (coverage > 0.0001) {
+        float4 primary = nativeAtlasSample(coordinate, nativeGlassLod(sidebarRadii.x));
+        float3 color = primary.rgb / max(primary.a, 0.000001);
+        float lod = nativeGlassLod(sidebarRadii.y);
+        float offset = lod * 0.25;
+        float4 sampledFill = (nativeAtlasSample(coordinate - offset, lod)
+            + nativeAtlasSample(coordinate + offset, lod)) * 0.5;
+        float3 fill = sampledFill.rgb / max(sampledFill.a, 0.000001);
+        color = sidebarFillWeights.x * min(color, fill)
+            + sidebarFillWeights.y * max(color, fill)
+            + (1.0 - sidebarFillWeights.x - sidebarFillWeights.y) * color;
+        color = mix(color, fill, sidebarFillWeights.z);
+        faceRgb = applySidebarFace(color);
+    }
+
+    float3 shadowedOrig = original * (1.0 - shadowAlpha);
+    float3 screenRgb = mix(shadowedOrig, faceRgb, coverage);
+    screenRgb *= (1.0 - ring);
+
+    float surfaceAlpha = coverage;
+    if (key > 0.0001) {
+        if (coverage < 1.0) {
+            float3 origFace = applySidebarFace(original);
+            float3 completion = mix(original, min(origFace, original), key);
+            screenRgb = mix(completion, screenRgb, coverage);
+        }
+        screenRgb *= 1.0 + (-0.3) * key * (3.0 - 2.0 * clamp(screenRgb, 0.0, 1.0));
+        surfaceAlpha = coverage + (1.0 - coverage) * key;
+    }
+
+    float highlightMask = (highlightAlpha > 0.0 && -field.x < 8.0 * pointScale + 1.0)
+        ? nativeCasdfHighlightCoverage(field.x, field.yz, pointScale, 0.0, 0.75) * highlightAlpha
+        : 0.0;
+    if (highlightMask > 0.0001) {
+        float4 actual = float4(clamp(screenRgb, 0.0, 1.5), 1.0);
+        float4 light = nativeVibrantColorMatrix(float4(0.0, 0.0, 0.0, highlightMask), actual);
+        screenRgb = light.rgb + screenRgb * (1.0 - light.a);
+        surfaceAlpha = light.a + surfaceAlpha * (1.0 - light.a);
+    }
+
+    float outAlpha = surfaceAlpha + shadowAlpha * (1.0 - surfaceAlpha);
+    return half4(clamp(screenRgb, 0.0, 1.0) * surfaceAlpha, clamp(outAlpha, 0.0, 1.0));
 }
 """
 
@@ -124,6 +205,7 @@ fun Modifier.sidebarGlassBackdrop(
     isDark: Boolean,
     mirrorEdgeEnabled: Boolean = true,
     isLeftSidebar: Boolean = true,
+    planar: Boolean = false,
 ): Modifier = composed {
     val graphicsContext = LocalGraphicsContext.current
     val governance = LocalDesktopRenderGovernance.current
@@ -146,20 +228,53 @@ fun Modifier.sidebarGlassBackdrop(
             val coords = cache.coordinates
             val posInRoot = coords?.takeIf { it.isAttached }?.localToRoot(Offset.Zero) ?: Offset.Zero
 
-            cache.dropShadow.drawDropShadow(
-                scope = this,
-                shape = shape,
-                radius = 20.dp,
-                offsetY = 6.dp,
-                color = Color.Black.copy(alpha = if (isDark) 0.32f else 0.14f),
-            )
-
             val dimensionDp = min(size.width, size.height) / density
-            val primaryRadiusPx = ((dimensionDp - 64f) / 96f).coerceIn(0.35f, 1f) * 8.dp.toPx()
+
+            if (planar) {
+                // A docked UIKit column is plain frost: one blurred sample plus a material tint.
+                // Keeping it off the CASDF pipeline also keeps it off the refracting shader path.
+                val planarPad = 24.dp.toPx()
+                val planarSize = IntSize(
+                    ceil(size.width + planarPad * 2f).toInt().coerceAtLeast(2),
+                    ceil(size.height + planarPad * 2f).toInt().coerceAtLeast(2),
+                )
+                val frost = cache.ensureMirroredLayer()
+                frost.prepareOffscreenLayer(
+                    planarSize,
+                    renderEffect = skikoBlurFilter(26.dp.toPx(), 26.dp.toPx()).toComposeRenderEffect(),
+                    clip = true,
+                )
+                frost.record(this, layoutDirection, planarSize) {
+                    backdrop.drawIntoConsumer(this, coords, planarPad)
+                }
+                translate(-planarPad, -planarPad) {
+                    drawLayer(frost)
+                }
+                drawRect(
+                    if (isDark) {
+                        Color(0xFF0E1016).copy(alpha = 0.62f)
+                    } else {
+                        Color(0xFFFFFFFF).copy(alpha = 0.72f)
+                    },
+                )
+                drawContent()
+                val hairline = if (isDark) Color(0x2BFFFFFF) else Color(0x1F000000)
+                drawLine(
+                    color = hairline,
+                    start = Offset(size.width - 0.5f, 0f),
+                    end = Offset(size.width - 0.5f, size.height),
+                    strokeWidth = 1f,
+                )
+                return@drawWithContent
+            }
+
+            val primaryRadiusPx = ((dimensionDp - 64f) / 96f).coerceIn(0f, 1f) * 8.dp.toPx()
             val fillRadiusPx = 16.dp.toPx()
-            val maxLod = nativeGlassLod(max(primaryRadiusPx, fillRadiusPx))
+            val maxLod = nativeGlassLod(max(primaryRadiusPx, fillRadiusPx)).coerceAtMost(5f)
             val mipSupport = 4.5f * (2f.pow(ceil(maxLod)) - 1f)
-            val padPx = (mipSupport + 26.dp.toPx()).coerceIn(24f, 120f)
+            val shadowProfile = navigationNativeShadowProfile(dimensionDp, clear = false)
+            val shadowSupport = navigationShadowSupportPx(shadowProfile.radiusDp, density)
+            val padPx = max(mipSupport + 30.dp.toPx(), shadowSupport + 4f).coerceIn(28f, 160f)
 
             val key = SidebarCacheKey(
                 sourceGeneration = backdrop.sourceGeneration,
@@ -171,6 +286,8 @@ fun Modifier.sidebarGlassBackdrop(
                 mirrorEdgeEnabled = mirrorEdgeEnabled,
                 isLeftSidebar = isLeftSidebar,
                 useMip = cfg.mip13TapEnabled,
+                useHighlight = !planar && cfg.specularHighlightEnabled,
+                planar = planar,
                 shape = shape,
             )
 
@@ -188,11 +305,38 @@ fun Modifier.sidebarGlassBackdrop(
                     ceil(size.height + padPx * 2f).toInt().coerceAtLeast(2),
                 )
                 val edgeX = if (isLeftSidebar) padPx + size.width else padPx
-                val reflectionExtent = min(size.width * 0.42f, 120.dp.toPx())
+                val reflectionExtent = min(size.width * 0.48f, 130.dp.toPx())
 
-                // Step A: Record raw backdrop + horizontal mirror portal along adjoining content edge
+                // Step A: Record raw backdrop + horizontal mirror portal + materialized separable extension blur
+                val extFilter = if (mirrorEdgeEnabled) {
+                    val sigma = 10.dp.toPx()
+                    val maskW = max(size.width * 0.28f, 16f)
+                    val sideDir = if (isLeftSidebar) 1f else -1f
+
+                    val hShader = cache.shaderCache.obtainRuntimeShader("MeluX.SidebarExt.H2", SidebarExtensionBlurShader)
+                    hShader.setFloatUniform("bounds", baseSize.width.toFloat(), baseSize.height.toFloat())
+                    hShader.setFloatUniform("edge", edgeX)
+                    hShader.setFloatUniform("maskWidth", maskW)
+                    hShader.setFloatUniform("maximumSigma", sigma)
+                    hShader.setFloatUniform("outsideDirection", sideDir)
+                    hShader.setFloatUniform("axis", 1f, 0f)
+
+                    val vShader = cache.shaderCache.obtainRuntimeShader("MeluX.SidebarExt.V2", SidebarExtensionBlurShader)
+                    vShader.setFloatUniform("bounds", baseSize.width.toFloat(), baseSize.height.toFloat())
+                    vShader.setFloatUniform("edge", edgeX)
+                    vShader.setFloatUniform("maskWidth", maskW)
+                    vShader.setFloatUniform("maximumSigma", sigma)
+                    vShader.setFloatUniform("outsideDirection", sideDir)
+                    vShader.setFloatUniform("axis", 0f, 1f)
+
+                    val hFilter = skikoRuntimeShaderFilter(hShader, "content")
+                    skikoRuntimeShaderFilter(vShader, "content", input = hFilter).toComposeRenderEffect()
+                } else {
+                    null
+                }
+
                 val mirroredLayer = cache.ensureMirroredLayer()
-                mirroredLayer.prepareOffscreenLayer(baseSize, renderEffect = null, clip = true)
+                mirroredLayer.prepareOffscreenLayer(baseSize, renderEffect = extFilter, clip = true)
                 mirroredLayer.record(
                     density = this,
                     layoutDirection = layoutDirection,
@@ -229,37 +373,16 @@ fun Modifier.sidebarGlassBackdrop(
                     }
                 }
 
-                // Step B & C: Chain 13-tap variable Gaussian extension blur -> 5-level 13-tap Mip Pyramid -> SidebarFaceShader
-                val extFilter = if (mirrorEdgeEnabled) {
-                    val sigma = 10.dp.toPx()
-                    val maskW = max(size.width * 0.28f, 16f)
-                    val sideDir = if (isLeftSidebar) 1f else -1f
+                // Step B: 6-level clamped 13-tap Mip Pyramid -> unified SidebarFaceShader
+                val mipInputs = buildSkiko13TapMipInputs(cache.shaderCache, baseSize)
 
-                    val hShader = cache.shaderCache.obtainRuntimeShader("MeluX.SidebarExt.H", SidebarExtensionBlurShader)
-                    hShader.setFloatUniform("edge", edgeX)
-                    hShader.setFloatUniform("maskWidth", maskW)
-                    hShader.setFloatUniform("maximumSigma", sigma)
-                    hShader.setFloatUniform("outsideDirection", sideDir)
-                    hShader.setFloatUniform("axis", 1f, 0f)
-
-                    val vShader = cache.shaderCache.obtainRuntimeShader("MeluX.SidebarExt.V", SidebarExtensionBlurShader)
-                    vShader.setFloatUniform("edge", edgeX)
-                    vShader.setFloatUniform("maskWidth", maskW)
-                    vShader.setFloatUniform("maximumSigma", sigma)
-                    vShader.setFloatUniform("outsideDirection", sideDir)
-                    vShader.setFloatUniform("axis", 0f, 1f)
-
-                    val hFilter = skikoRuntimeShaderFilter(hShader, "content")
-                    skikoRuntimeShaderFilter(vShader, "content", input = hFilter)
-                } else {
-                    null
-                }
-
-                val mipInputs = buildSkiko13TapMipInputs(cache.shaderCache, baseInput = extFilter)
-
-                val faceShader = cache.shaderCache.obtainRuntimeShader("MeluX.SidebarFace", SidebarFaceShader)
+                val faceShader = cache.shaderCache.obtainRuntimeShader("MeluX.SidebarFaceV2", SidebarFaceShader)
                 faceShader.setFloatUniform("nativeAtlasBaseSize", baseSize.width.toFloat(), baseSize.height.toFloat())
-                faceShader.setFloatUniform("nativeAtlasLastLevel", 4f)
+                faceShader.setFloatUniform("nativeAtlasLastLevel", 5f)
+                faceShader.setFloatUniform("size", size.width, size.height)
+                faceShader.setFloatUniform("cornerRadii", glassCornerRadii(shape, size, layoutDirection, this))
+                faceShader.setFloatUniform("captureOrigin", padPx, padPx)
+                faceShader.setFloatUniform("pointScale", density)
                 faceShader.setFloatUniform("sidebarRadii", primaryRadiusPx, fillRadiusPx)
                 faceShader.setFloatUniform(
                     "sidebarFillWeights",
@@ -267,14 +390,29 @@ fun Modifier.sidebarGlassBackdrop(
                     if (isDark) 0f else 0.9f,
                     0.5f,
                 )
+                // Exact upstream SidebarGlassFilter.kt SidebarRecipe.FaceEffect parameters
                 faceShader.setFloatUniform(
                     "sidebarFace",
-                    if (isDark) 0.65f else 1.2f,
-                    if (isDark) 0.10f else 0.40f,
-                    if (isDark) 0.52f else 1.03f,
+                    if (isDark) 0.6f else 1.2f,
+                    if (isDark) 0.1f else 0.4f,
+                    if (isDark) 0.5f else 1.03f,
                     if (isDark) 1.0f else 0.85f,
                 )
-                faceShader.setFloatUniform("sidebarWhiteFill", if (isDark) 0f else 0.22f)
+                faceShader.setFloatUniform("sidebarWhiteFill", if (isDark) 0f else 0.2f)
+                faceShader.setFloatUniform("keyThreshold", navigationGlassKeyThreshold(isDark, 0f))
+                faceShader.setFloatUniform(
+                    "highlightAlpha",
+                    if (!planar && cfg.specularHighlightEnabled) 1.0f else 0f,
+                )
+                faceShader.setFloatUniform("planarFace", if (planar) 1f else 0f)
+                faceShader.setFloatUniform(
+                    "shadowParams",
+                    if (planar) 0f else shadowProfile.radiusDp * density,
+                    if (planar) 0f else shadowProfile.opacity,
+                    8.dp.toPx(),
+                    0.30f,
+                )
+                NativeVibrantColorMatrix.RegularHighlight.configure(faceShader)
 
                 val out = cache.ensureOutputLayer()
                 out.prepareOffscreenLayer(
@@ -294,21 +432,8 @@ fun Modifier.sidebarGlassBackdrop(
                 out
             }
 
-            updateClipPath(cache.clipPath, shape, this)
-            clipPath(cache.clipPath) {
-                translate(-cache.cachedPadPx, -cache.cachedPadPx) {
-                    drawLayer(faceLayer)
-                }
-            }
-
-            if (cfg.specularHighlightEnabled) {
-                cache.highlight.drawHighlight(
-                    scope = this,
-                    shape = shape,
-                    color = Color.White,
-                    angleDegrees = 28f,
-                    alpha = if (isDark) 0.55f else 0.85f,
-                )
+            translate(-cache.cachedPadPx, -cache.cachedPadPx) {
+                drawLayer(faceLayer)
             }
 
             drawContent()
@@ -325,6 +450,8 @@ private data class SidebarCacheKey(
     val mirrorEdgeEnabled: Boolean,
     val isLeftSidebar: Boolean,
     val useMip: Boolean,
+    val useHighlight: Boolean,
+    val planar: Boolean,
     val shape: Shape,
 )
 
@@ -332,10 +459,6 @@ private class SidebarGlassDrawCache(
     private val graphicsContext: GraphicsContext,
 ) {
     val shaderCache = SkikoRuntimeShaderCacheImpl()
-    val mipPyramid = SkikoMipPyramidSession(graphicsContext, shaderCache)
-    val highlight = SkikoHighlightRenderer(shaderCache)
-    val dropShadow = SkikoDropShadowRenderer(graphicsContext)
-    val clipPath = Path()
     val layerPaint = Paint()
     var coordinates: LayoutCoordinates? = null
 
@@ -353,8 +476,6 @@ private class SidebarGlassDrawCache(
         outputLayer ?: graphicsContext.createGraphicsLayer().also { outputLayer = it }
 
     fun release() {
-        mipPyramid.release()
-        dropShadow.release()
         mirroredLayer?.let(graphicsContext::releaseGraphicsLayer)
         outputLayer?.let(graphicsContext::releaseGraphicsLayer)
         mirroredLayer = null

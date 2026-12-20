@@ -1,8 +1,12 @@
 package io.github.lumine.melux.source.script
 
 import com.google.gson.JsonParser
+import io.github.lumine.melux.core.model.CachePolicy
 import io.github.lumine.melux.core.model.ContentType
+import io.github.lumine.melux.core.model.LyricFormat
 import io.github.lumine.melux.core.model.PageRequest
+import io.github.lumine.melux.core.model.PlaybackQuality
+import io.github.lumine.melux.core.model.SourceCapability
 import io.github.lumine.melux.core.model.SourceFeedTarget
 import io.github.lumine.melux.core.model.TrackRef
 import io.github.lumine.melux.core.model.SourceErrorCode
@@ -225,5 +229,155 @@ class ScriptMusicProviderTest {
         val provider = manager.provider("org.melux.test.typed")!!
         assertEquals(SourceStatus.READY, provider.status)
         assertTrue(provider.invokeFeature("login", "sessionState").asJsonObject.get("authenticated").asBoolean)
+    }
+
+    @Test
+    fun `playback resolution supports quality ladder cursors, NO_STORE, and rejects unauthorized urls`() = runBlocking {
+        val root = Files.createTempDirectory("melux-source-playback")
+        val manifest = """
+            {
+              "id": "org.melux.test.playback",
+              "name": "Playback Test Source",
+              "author": "MeluX",
+              "version": "1.0.0",
+              "apiVersion": 2,
+              "capabilities": ["catalog.track", "playback.resolve", "playback.qualities", "lyrics.get"],
+              "permissions": {"network": ["api.example.com", "*.cdn.example.com"]}
+            }
+        """.trimIndent()
+        val script = """
+            globalThis.sourcePlugin = {
+              'catalog.track'(p) { return { trackId: p.trackId, title: 'Track', artists: ['A'], durationMs: 1000 }; },
+              'playback.qualities'(p) {
+                if (!p.cursor) return { items: ['standard', 'exhigh'], nextCursor: 'page2' };
+                return { items: ['exhigh', 'lossless', 'hires'] };
+              },
+              'playback.resolve'(p) {
+                if (p.trackId === 'ladder') {
+                  if (!p.cursor) return { nextCursor: 'step-2' };
+                  return {
+                    uri: 'https://m1.cdn.example.com/audio/ladder.flac',
+                    quality: 'lossless',
+                    mimeType: 'audio/flac',
+                    contentLength: 1048576,
+                    contentId: 'md5-ladder',
+                    expiresAtMs: Date.now() + 600000,
+                    cachePolicy: 'NO_STORE'
+                  };
+                }
+                if (p.trackId === 'evil') {
+                  return { uri: 'https://untrusted.other.net/steal.mp3', quality: 'exhigh' };
+                }
+                return {
+                  uri: 'https://api.example.com/stream/' + p.trackId + '.mp3',
+                  quality: p.quality || 'exhigh',
+                  headers: { 'X-Trace': 'ok' },
+                  mimeType: 'audio/mpeg',
+                  cachePolicy: 'ALLOW'
+                };
+              },
+              'lyrics.get'(p) {
+                if (p.trackId === 'missing') return { error: 'NOT_FOUND' };
+                if (p.trackId === 'none') return null;
+                return { text: '[00:00.00]Hello', translation: '[00:00.00]你好', offsetMs: 100 };
+              }
+            };
+        """.trimIndent()
+        val provider = install(root, manifest, script).provider("org.melux.test.playback")!!
+
+        assertTrue(SourceCapability.PLAYBACK_RESOLVE in provider.capabilities)
+        assertTrue(SourceCapability.PLAYBACK_QUALITIES in provider.capabilities)
+        assertTrue(SourceCapability.LYRICS_GET in provider.capabilities)
+
+        // Paginated qualities deduplicated in order
+        val qualities = provider.listQualities(TrackRef(provider.id, "ladder"))
+        assertEquals(listOf("standard", "exhigh", "lossless", "hires"), qualities.map { it.id })
+
+        // Quality ladder cursor hop + NO_STORE
+        val ladderRef = TrackRef(provider.id, "ladder")
+        val resolved = provider.resolvePlayback(ladderRef, PlaybackQuality.HIRES)
+        assertEquals(ladderRef, resolved.trackRef)
+        assertEquals(PlaybackQuality.LOSSLESS, resolved.selectedQuality)
+        assertEquals("https://m1.cdn.example.com/audio/ladder.flac", resolved.resource.url)
+        assertEquals(CachePolicy.NO_STORE, resolved.resource.cachePolicy)
+        assertEquals(1_048_576L, resolved.resource.sizeBytes)
+        assertTrue(resolved.resource.handle != null)
+
+        // Unauthorized URL is rejected as INVALID_RESPONSE without breaking subsequent operations
+        val rejected = assertFailsWith<SourceException> {
+            provider.resolvePlayback(TrackRef(provider.id, "evil"), PlaybackQuality.EXHIGH)
+        }
+        assertEquals(SourceErrorCode.INVALID_RESPONSE, rejected.code)
+        assertEquals(SourceStatus.READY, provider.status)
+
+        val normal = provider.resolvePlayback(TrackRef(provider.id, "good"), PlaybackQuality.STANDARD)
+        assertEquals("https://api.example.com/stream/good.mp3", normal.resource.url)
+        assertEquals(PlaybackQuality.STANDARD, normal.selectedQuality)
+        assertEquals(mapOf("X-Trace" to "ok"), normal.resource.headers)
+        assertEquals(CachePolicy.ALLOW_CACHE, normal.resource.cachePolicy)
+
+        // Lyrics resolution
+        val lyrics = provider.getLyrics(ladderRef)
+        assertEquals("[00:00.00]Hello", lyrics?.lrc)
+        assertEquals("[00:00.00]你好", lyrics?.translatedLrc)
+        assertEquals(LyricFormat.LRC, lyrics?.format)
+        assertEquals(100L, lyrics?.offsetMs)
+        assertEquals("Playback Test Source", lyrics?.sourceName)
+        assertNull(provider.getLyrics(TrackRef(provider.id, "missing")))
+        assertNull(provider.getLyrics(TrackRef(provider.id, "none")))
+    }
+
+    @Test
+    fun `packaged asset audio resolves inside owning package and blocks traversal`() = runBlocking {
+        val root = Files.createTempDirectory("melux-source-asset")
+        val manifest = """
+            {
+              "id": "org.melux.test.asset",
+              "name": "Asset Source",
+              "author": "MeluX",
+              "version": "1.0.0",
+              "apiVersion": 1,
+              "capabilities": ["catalog.track", "playback.resolve", "lyrics.get"]
+            }
+        """.trimIndent()
+        val script = """
+            globalThis.sourcePlugin = {
+              'catalog.track'(p) { return { trackId: p.trackId, title: 'Tone', artists: ['SDK'], durationMs: 1000 }; },
+              'playback.resolve'(p) {
+                if (p.trackId === 'escape') return { uri: 'asset://../index.js', quality: 'standard' };
+                if (p.trackId === 'missing') return { uri: 'asset://missing.wav', quality: 'standard' };
+                return { uri: 'asset://tone.wav', quality: 'standard', mimeType: 'audio/wav' };
+              },
+              'lyrics.get'() { return { text: '[00:00.00]Tone' }; }
+            };
+        """.trimIndent()
+        val manager = manager(root)
+        val pkg = root.resolve("asset.meisource").toFile()
+        pkg.writeBytes(
+            PluginPackageFixtures.packageOf(
+                manifest = manifest,
+                script = script,
+                assets = mapOf("tone.wav" to ByteArray(44) { 1 }),
+            ),
+        )
+        manager.install(pkg)
+        val provider = manager.provider("org.melux.test.asset")!!
+
+        // API 1 without playback.qualities returns empty list instead of throwing
+        assertTrue(provider.listQualities(TrackRef(provider.id, "tone")).isEmpty())
+
+        val resolution = provider.resolvePlayback(TrackRef(provider.id, "tone"))
+        assertTrue(resolution.resource.url.startsWith("file:"))
+        assertEquals(44L, resolution.resource.sizeBytes)
+
+        assertEquals(
+            SourceErrorCode.INVALID_RESPONSE,
+            assertFailsWith<SourceException> { provider.resolvePlayback(TrackRef(provider.id, "escape")) }.code,
+        )
+        assertEquals(
+            SourceErrorCode.INVALID_RESPONSE,
+            assertFailsWith<SourceException> { provider.resolvePlayback(TrackRef(provider.id, "missing")) }.code,
+        )
+        assertEquals("[00:00.00]Tone", provider.getLyrics(TrackRef(provider.id, "tone"))?.lrc)
     }
 }
